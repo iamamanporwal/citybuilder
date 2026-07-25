@@ -1,0 +1,30 @@
+name: CI
+
+# Generated 2026-07-25. Asserts only what this repo declares: the lockfile resolves, and any
+# lint/typecheck/test/build script that actually exists in package.json runs. Steps are not
+# invented — a red here means something real.
+
+on:
+  workflow_dispatch:
+  push:
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    # node in the job container serves two masters: this repo's toolchain, and the JS
+    # actions the runner execs inside it (a container without node fails checkout at exit 127).
+    container:
+      image: node:22-bookworm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install
+        run: npm ci
+      - name: Test
+        run: npm run test
+      - name: Build
+        run: npm run build
