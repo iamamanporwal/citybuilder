@@ -97,6 +97,7 @@ else:
 def make_cam(name, loc, look_at, lens=28):
     cam_data = bpy.data.cameras.new(name)
     cam_data.lens = lens
+    cam_data.clip_start = 0.4      # depth-buffer hygiene, matches build.py
     cam_data.clip_end = 20000
     cam = bpy.data.objects.new(name, cam_data)
     scene.collection.objects.link(cam)
@@ -107,18 +108,24 @@ def make_cam(name, loc, look_at, lens=28):
     return cam
 
 
-sun_data = bpy.data.lights.new("Sun", "SUN")
-sun_data.energy = 3.5
-sun = bpy.data.objects.new("Sun", sun_data)
-sun.rotation_euler = (math.radians(45), 0, math.radians(35))
-scene.collection.objects.link(sun)
-if scene.world is None:
-    scene.world = bpy.data.worlds.new("World")
-scene.world.use_nodes = True
-bg = scene.world.node_tree.nodes.get("Background")
-if bg:
-    bg.inputs[0].default_value = (0.55, 0.7, 0.9, 1.0)
-    bg.inputs[1].default_value = 0.7
+# The build now installs its own sun/sky/atmosphere rig (citybuilder_osm
+# .lighting). Only fall back to the old flat-grey setup when it is absent,
+# otherwise the scene gets two suns and double-lit renders.
+if bpy.data.collections.get("CityBuilder Lighting"):
+    print("[matrix] using the plugin lighting rig")
+else:
+    sun_data = bpy.data.lights.new("Sun", "SUN")
+    sun_data.energy = 3.5
+    sun = bpy.data.objects.new("Sun", sun_data)
+    sun.rotation_euler = (math.radians(45), 0, math.radians(35))
+    scene.collection.objects.link(sun)
+    if scene.world is None:
+        scene.world = bpy.data.worlds.new("World")
+    scene.world.use_nodes = True
+    bg = scene.world.node_tree.nodes.get("Background")
+    if bg:
+        bg.inputs[0].default_value = (0.55, 0.7, 0.9, 1.0)
+        bg.inputs[1].default_value = 0.7
 
 # road-level camera: midpoint of the longest drivable non-bridge road
 best = max((r for r in export_data["roads"] if r["drivable"] and not r["bridge"]),

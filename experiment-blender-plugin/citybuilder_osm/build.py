@@ -10,16 +10,55 @@ import bpy
 
 import os
 
-from . import (elevation, geom, junctions, landmarks_gen, matlib, overpass,
-               profile, props_gen, recognizer, roadmerge, roadnet, roofs,
-               terrain, texcache, vegetation)
+from . import (decals, elevation, geom, junction_kit, junctions, landmarks_gen,
+               lighting, matlib, overpass, profile, props_gen, recognizer,
+               roadnet, roadprep, roofs, terrain, texcache, vegetation)
 
 ROOT_NAME = "CityBuilder"
 SUBS = ("Ground", "Roads", "Junctions", "Areas", "Buildings", "Landmarks",
         "Props", "Trees", "Vegetation")
 
 WATER_SURFACE_Z = -1.2
-AREA_Z = {"sand": 0.037, "grass": 0.022, "park": 0.032, "forest": 0.042}
+
+# ---- surface hygiene (v0.8) --------------------------------------------------
+# Everything below exists to stop two surfaces from occupying the same height.
+# Coplanar geometry z-fights, and z-fighting is what reads as "the textures
+# flicker" when the camera moves.
+ROAD_SINK = 0.18       # conformed ground sits this far UNDER the carriageway.
+                       # It used to conform to exactly the road elevation, and
+                       # since the crown is 0 at the kerbs the terrain and the
+                       # asphalt edge were the same plane. The road's own skirt
+                       # runs to −0.35, so the sink stays hidden.
+BUILDING_INSET = 0.02  # footprints pulled in so a party wall shared by two OSM
+                       # buildings cannot render as two coplanar faces (F11)
+PLAZA_H = 0.14         # paver slab above the ground it stands on
+PLAZA_MAX_TILT = 0.8   # ... but never more than this above its mean ground
+AREA_LIFT = {"grass": 0.05, "park": 0.07, "sand": 0.09, "forest": 0.11}
+AREA_LIFT_DEFAULT = 0.05
+AREA_LIFT_STEP = 0.006  # per-polygon nudge: overlapping same-kind areas (two
+                        # parks over one another) would otherwise be coplanar
+AREA_MAX_EDGE = 16.0    # draped areas refine to this so they follow terrain
+AREA_ROUNDS = 3
+AREA_FINE_EDGE = 1.5    # ... and to this along the kerb line when cutting
+AREA_MASK_ROUNDS = 6
+AREA_TRI_CAP = 24000    # runaway guard for one polygon
+PAVE_MARGIN = 0.2       # slack added to the road footprint mask
+VIEW_NEAR = 0.4         # near clip: 0.1 m destroys depth precision at city scale
+# Classes a plaza polygon simply IS: in an old town the square and the footways
+# crossing it are the same physical pavement, tagged twice. Drawing both stacks
+# a raised slab on a ribbon. The ribbon loses (the export keeps the road).
+PLAZA_ABSORBS = frozenset(("pedestrian", "footway", "path", "steps",
+                           "living_street", "cycleway", "service"))
+
+# ---- edge bevel (PLAN §7 item 0.3) -------------------------------------------
+# Perfectly sharp 90° edges are the loudest "this is CG" tell at close range:
+# real kerbs, walls and slabs all catch a highlight along their arris. A 3 mm
+# bevel is invisible as geometry and completely changes how a kerb reads.
+BEVEL_WIDTH = 0.003
+BEVEL_ANGLE = 40.0     # degrees; only bevel genuine corners, not smooth strips
+BEVEL_TARGETS = ("Roads", "Junctions", "Areas", "Buildings", "Piers",
+                 "Structures")
+
 AREA_MAT = {"water": "water", "park": "grass", "grass": "grass",
             "forest": "forest_floor", "sand": "sand", "plaza": "paver"}
 SURFACE_EXPORT = {
@@ -124,35 +163,181 @@ def meshdata_to_object(name, md, coll):
 
 # ---- small local generators ---------------------------------------------------
 
-def _subdivided_area(ring, holes, z_of, max_edge=25.0, rounds=2):
-    """Tessellate an area ring (+holes) and midpoint-subdivide so faces follow terrain."""
+def plaza_index(areas):
+    """(x, y) -> True inside a plaza / pedestrian-area polygon."""
+    grid = geom.SpatialGrid(cell=48.0)
+    n = 0
+    for a in areas:
+        if a.get("kind") != "plaza" or len(a.get("ring") or ()) < 3:
+            continue
+        ring = a["ring"]
+        xs = [p[0] for p in ring]
+        ys = [p[1] for p in ring]
+        grid.insert(min(xs), min(ys), max(xs), max(ys),
+                    (ring, a.get("holes") or ()))
+        n += 1
+    if not n:
+        return lambda x, y: False
+
+    def inside(x, y):
+        for ring, holes in grid.query(x, y):
+            if (vegetation._in_ring((x, y), ring)
+                    and not any(vegetation._in_ring((x, y), h) for h in holes)):
+                return True
+        return False
+
+    return inside
+
+
+def _absorbed_by_plaza(pts, in_plaza):
+    """Is this whole centreline inside a plaza? (start, middle and end tested)"""
+    if len(pts) < 2:
+        return False
+    probes = (pts[0], pts[len(pts) // 2], pts[-1])
+    return all(in_plaza(p[0], p[1]) for p in probes)
+
+
+def pavement_mask(segs, juncs, framed=True, margin=PAVE_MARGIN):
+    """(x, y) -> True under finished road surface: carriageway + reveal + curb
+    + verge + footpath for every ribbon, plus each junction pad and its corner
+    bands. Bridges are excluded — their deck is in the air, the ground below it
+    is real ground.
+
+    Two things use it. Draped areas get cut out of it (OSM parks and greens
+    routinely run to the road centreline, and lifted a few cm over the
+    conformed ground they rendered as grass lying on the carriageway), and the
+    verge planner rejects against it (tufts sat on the sidewalk, base on the
+    terrain 16 cm below, so blades grew through the slabs).
+    """
+    grid = geom.SpatialGrid(cell=24.0)
+    n = 0
+    for s in segs:
+        pts = s.get("pts") or ()
+        if len(pts) < 2 or s.get("bridge"):
+            continue
+        r = margin + profile.frame_half(
+            s["width"], s.get("cls"), s.get("surface"), framed=framed,
+            bridge=False, at_junction=False)
+        for i in range(len(pts) - 1):
+            grid.insert_segment(pts[i], pts[i + 1], (pts[i], pts[i + 1], r),
+                                pad=r)
+            n += 1
+    for j in juncs:
+        cx, cy = j["center"]
+        r = 0.0
+        for a in j.get("arms") or ():
+            fh = profile.frame_half(a["width"], a.get("cls"), framed=framed)
+            d = math.hypot(a["p"][0] - cx, a["p"][1] - cy)
+            r = max(r, math.hypot(d, fh))   # the pad's outermost corner point
+        if r > 0.0:
+            c = (cx, cy)
+            grid.insert_segment(c, c, (c, c, r + margin), pad=r + margin)
+            n += 1
+    if not n:
+        return lambda x, y: False
+
+    def masked(x, y):
+        for a, b, r in grid.query(x, y):
+            if geom.seg_point_dist((x, y), a, b)[0] <= r:
+                return True
+        return False
+
+    return masked
+
+
+def _subdivided_area(ring, holes, z_of, max_edge=AREA_MAX_EDGE,
+                     rounds=AREA_ROUNDS, masked=None,
+                     fine_edge=AREA_FINE_EDGE, mask_rounds=AREA_MASK_ROUNDS,
+                     tri_cap=AREA_TRI_CAP):
+    """Tessellate an area ring (+holes), refine it, drape it on the ground and
+    (when `masked` is given) cut the road footprint out of it.
+
+    Refinement is red-green: an edge splits only when it is too long for the
+    draped mesh to follow the terrain, or when it straddles the pavement
+    boundary. Neighbouring triangles share midpoints through one cache, so
+    selective refinement stays crack-free (a plain "subdivide the ones I care
+    about" pass leaves T-junctions, which show as hairline gaps). The cut then
+    drops whole triangles by centroid, following the kerb to ~fine_edge.
+    """
     verts2d, tris = geom.tessellate(ring, holes)
-    verts = [list(p) for p in verts2d]
-    for _ in range(rounds):
-        if not tris:
+    verts = [[float(p[0]), float(p[1])] for p in verts2d]
+    tris = [list(t) for t in tris]
+    if not tris:
+        return [], []
+    mv = [bool(masked(v[0], v[1])) for v in verts] if masked else None
+    mid_cache = {}
+
+    def ekey(a, b):
+        return (a, b) if a < b else (b, a)
+
+    def midpoint(a, b):
+        k = ekey(a, b)
+        i = mid_cache.get(k)
+        if i is None:
+            i = len(verts)
+            verts.append([(verts[a][0] + verts[b][0]) / 2.0,
+                          (verts[a][1] + verts[b][1]) / 2.0])
+            if mv is not None:
+                mv.append(bool(masked(verts[i][0], verts[i][1])))
+            mid_cache[k] = i
+        return i
+
+    for rnd in range(max(rounds, mask_rounds if masked else 0)):
+        if len(tris) >= tri_cap:
             break
-        long_edge = max(
-            max(math.hypot(verts[t[i]][0] - verts[t[(i + 1) % 3]][0],
-                           verts[t[i]][1] - verts[t[(i + 1) % 3]][1]) for i in range(3))
-            for t in tris)
-        if long_edge <= max_edge:
+        marks = {}
+        for t in tris:
+            for i in range(3):
+                a, b = t[i], t[(i + 1) % 3]
+                k = ekey(a, b)
+                if k in marks:
+                    continue
+                ln = math.hypot(verts[a][0] - verts[b][0],
+                                verts[a][1] - verts[b][1])
+                hit = rnd < rounds and ln > max_edge
+                if not hit and mv is not None and ln > fine_edge:
+                    mx = (verts[a][0] + verts[b][0]) / 2.0
+                    my = (verts[a][1] + verts[b][1]) / 2.0
+                    hit = mv[a] != mv[b] or bool(masked(mx, my)) != mv[a]
+                marks[k] = hit
+        if not any(marks.values()):
             break
         new_tris = []
-        cache = {}
-
-        def midpoint(a, b):
-            k = (min(a, b), max(a, b))
-            if k not in cache:
-                cache[k] = len(verts)
-                verts.append([(verts[a][0] + verts[b][0]) / 2,
-                              (verts[a][1] + verts[b][1]) / 2])
-            return cache[k]
-
-        for a, b, c in tris:
-            ab, bc, ca = midpoint(a, b), midpoint(b, c), midpoint(c, a)
-            new_tris += [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]
+        for t in tris:
+            a, b, c = t
+            e = [marks[ekey(a, b)], marks[ekey(b, c)], marks[ekey(c, a)]]
+            hits = sum(e)
+            if hits == 0:
+                new_tris.append(t)
+            elif hits == 3:
+                ab, bc, ca = midpoint(a, b), midpoint(b, c), midpoint(c, a)
+                new_tris += [[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]
+            elif hits == 2:
+                while e[2]:              # rotate so the UNmarked edge is c→a
+                    a, b, c = b, c, a
+                    e = e[1:] + e[:1]
+                ab, bc = midpoint(a, b), midpoint(b, c)
+                new_tris += [[a, ab, bc], [ab, b, bc], [a, bc, c]]
+            else:
+                while not e[0]:          # rotate so the marked edge is a→b
+                    a, b, c = b, c, a
+                    e = e[1:] + e[:1]
+                ab = midpoint(a, b)
+                new_tris += [[a, ab, c], [ab, b, c]]
         tris = new_tris
-    return [(x, y, z_of(x, y)) for x, y in verts], tris
+
+    if masked:
+        tris = [t for t in tris if not masked(
+            (verts[t[0]][0] + verts[t[1]][0] + verts[t[2]][0]) / 3.0,
+            (verts[t[0]][1] + verts[t[1]][1] + verts[t[2]][1]) / 3.0)]
+
+    remap = {}
+    out_tris = [[remap.setdefault(i, len(remap)) for i in t] for t in tris]
+    verts3 = [None] * len(remap)
+    for old, new in remap.items():
+        x, y = verts[old]
+        verts3[new] = (x, y, z_of(x, y))
+    return verts3, out_tris
 
 
 def _rail_meshdata(rails, field):
@@ -266,6 +451,52 @@ def prepare_textures(enabled, quality="med", progress=None):
     return len(maps)
 
 
+def add_edge_bevel(obj, width=BEVEL_WIDTH, angle=BEVEL_ANGLE):
+    """Attach a clamped angle-limited Bevel modifier. Non-destructive, so an
+    artist can dial it or drop it; harmless if the modifier type is missing."""
+    if obj is None or obj.type != "MESH":
+        return None
+    try:
+        m = obj.modifiers.new("CB Bevel", "BEVEL")
+    except (RuntimeError, TypeError):
+        return None
+    m.width = width
+    m.segments = 1
+    m.limit_method = "ANGLE"
+    m.angle_limit = math.radians(angle)
+    m.use_clamp_overlap = True      # thin strips (markings, decals) stay intact
+    try:
+        m.harden_normals = False    # merged city meshes have no custom normals
+        m.miter_outer = "MITER_ARC"
+    except (AttributeError, TypeError):
+        pass
+    return m
+
+
+def setup_view_clipping(radius):
+    """Widen every viewport/camera near plane and pull the far plane in.
+
+    Depth precision is dominated by the near/far ratio. Blender's 0.1 m default
+    near plane over a 2 km scene leaves ~15 cm of depth resolution at 500 m, so
+    road markings (+5.5 cm), draped areas and the junction pad all start
+    trading pixels with what is under them — the shimmer that reads as
+    flickering textures. 0.4 m near costs nothing at street level (the driver
+    camera is metres from anything) and buys ~4× the precision.
+    """
+    far = max(2000.0, float(radius) * 6.0)
+    for screen in bpy.data.screens:
+        for area in screen.areas:
+            if area.type != "VIEW_3D":
+                continue
+            for space in area.spaces:
+                if space.type == "VIEW_3D":
+                    space.clip_start = VIEW_NEAR
+                    space.clip_end = far
+    for cam in bpy.data.cameras:
+        cam.clip_start = VIEW_NEAR
+        cam.clip_end = far
+
+
 # ---- orchestrator --------------------------------------------------------------
 
 def build_scene(context, graph, params, progress=None):
@@ -275,8 +506,12 @@ def build_scene(context, graph, params, progress=None):
         if progress:
             progress(pct, label)
 
-    # arm the material library (photo PBR or procedural) BEFORE any mesh is built
+    # arm the material library (photo PBR or procedural) BEFORE any mesh is
+    # built — including the v0.9 look dials, which change the node graphs
     tick(2, "textures")
+    look = matlib.set_look(wetness=params.get("wetness", 0.0),
+                           macro=params.get("macro_variation", 1.0),
+                           wear=params.get("road_wear", 1.0))
     n_tex = prepare_textures(params.get("photo_textures", True),
                              params.get("quality", "med"),
                              progress=lambda f, label: tick(2 + f * 3, label))
@@ -286,13 +521,19 @@ def build_scene(context, graph, params, progress=None):
     counts = {"textured_keys": counts_tex}
     radius = params["radius"]
 
-    # Phase 1 pre-pass: merge parallel ways (dual carriageways clamped to the
-    # median, cycle tracks/sidewalks absorbed into their host cross-section)
-    # BEFORE the elevation solve so the whole pipeline sees one street
-    tick(4, "road merge")
-    graph["roads"], merge_info = roadmerge.preprocess(graph["roads"])
-    counts["absorbed_paths"] = merge_info["removed"]
-    counts["dual_pairs"] = len(merge_info["duals"])
+    # Road-graph pre-pass (roads-v3 §2.6, roadprep.py owns the order): crossings
+    # become junction paint, refuge islands/aisles are dropped, parallel ways are
+    # merged (duals clamped, cycle tracks banded, pavements absorbed), then every
+    # way is CUT at the nodes where it really meets another — without that last
+    # step an intersection inside a way is invisible to roadnet and renders as
+    # one street's footpath laid across another.
+    tick(4, "road graph")
+    graph["roads"], graph["crossings"], prep = roadprep.prepare(graph["roads"])
+    crossings = graph["crossings"]
+    counts.update({k: prep[k] for k in
+                   ("absorbed_paths", "dual_pairs", "crossings",
+                    "sidewalks_absorbed", "sidewalk_orphans", "ways_split",
+                    "parts_added")})
 
     # clip area rings to the scene rect — relations (rivers, big parks) drag
     # kilometres of out-of-scene geometry otherwise (app: clipRingToRect)
@@ -316,51 +557,103 @@ def build_scene(context, graph, params, progress=None):
     tick(12, "corridor solve")
     solve = elevation.solve(graph["roads"], field)
     tick(20, "road network")
-    network = roadnet.build_network(graph["roads"], solve)
+    framed = params.get("framed", True)
+    network = roadnet.build_network(graph["roads"], solve, framed=framed)
     segs = network["segments"]
     juncs = network["junctions"]
     counts["junctions"] = len(juncs)
 
-    # 2. terrain (conformed ground)
+    # 2. terrain (conformed ground, sunk under the pavement)
     tick(28, "terrain")
     corridors = [{"pts": s["pts"], "elev": s["elev"], "half": s["width"] / 2, "pave": 4.0}
                  for s in segs if not s["bridge"] and not s["internal"] and len(s["pts"]) >= 2]
-    ter_md = terrain.build_terrain(field, radius, corridors, params.get("quality", "med"))
+    # junction pads are wider than any of their arms' corridors — flatten (and
+    # sink) the ground under each one too, or the terrain grid pokes up through
+    # the pad between the mouths
+    for j in juncs:
+        arms = j.get("arms") or ()
+        if not arms:
+            continue
+        cx, cy = j["center"]
+        reach = max(math.hypot(a["p"][0] - cx, a["p"][1] - cy) for a in arms)
+        jz = min([float(j["z"])] + [float(a["z"]) for a in arms
+                                    if a.get("z") is not None])
+        corridors.append({"pts": [(cx, cy), (cx, cy)], "elev": [jz, jz],
+                          "half": reach + 1.0, "pave": 2.0})
+    ter_md = terrain.build_terrain(field, radius, corridors,
+                                   params.get("quality", "med"), sink=ROAD_SINK)
     meshdata_to_object("Terrain", ter_md, subs["Ground"])
-    # ground height as the terrain mesh sees it (roads burned in) — one sampler reused
-    # by areas and props so nothing pokes through the conformed ground
-    conformed_z = terrain.make_conform_sampler(field, corridors)
+    # ground height as the terrain MESH sees it (sink included) — areas, props
+    # and greenery use this so nothing pokes through the conformed ground
+    conformed_z = terrain.make_conform_sampler(field, corridors, sink=ROAD_SINK)
+    # ... and the same field at PAVEMENT level (no sink), for solids that must
+    # stand on the road surface rather than on the terrain beside it
+    paved_z = terrain.make_conform_sampler(field, corridors)
+    # footprint of everything paved: areas get cut out of it, verges rejected
+    paved_at = pavement_mask(segs, juncs, framed=framed)
+    in_plaza = plaza_index(graph["areas"])
 
-    # 3. junction pads
+    # segments a plaza polygon already paves — see PLAZA_ABSORBS
+    absorbed = {s["road_idx"] for s in segs
+                if s["cls"] in PLAZA_ABSORBS
+                and _absorbed_by_plaza(s["pts"], in_plaza)}
+    counts["plaza_absorbed"] = len(absorbed)
+
+    # 3. junction pads (skipped where every arm is plaza-paved already)
     tick(38, "junctions")
     jm = geom.new_meshdata()
+    n_j = 0
+    use_kit = params.get("junction_kit", True)
+    fam_counts = {}
     for j in juncs:
-        geom.merge_meshdata(jm, junctions.build_junction(j))
+        arms = j.get("arms") or ()
+        if arms and all(a["seg_idx"] in absorbed for a in arms):
+            continue
+        geom.merge_meshdata(jm, junctions.build_junction(j, kit=use_kit))
+        fam = junction_kit.family_of(j)
+        fam_counts[fam] = fam_counts.get(fam, 0) + 1
+        n_j += 1
+    counts["junction_families"] = " ".join(f"{k}:{v}" for k, v in
+                                           sorted(fam_counts.items()))
     meshdata_to_object("Junctions", jm, subs["Junctions"])
+    counts["junctions_drawn"] = n_j
 
-    # 4. road sweeps + markings + piers
+    # 4. road sweeps + markings + surface decals + piers
     tick(48, "roads")
     road_md = geom.new_meshdata()
     mark_md = geom.new_meshdata()
+    decal_md = geom.new_meshdata()
+    do_decals = params.get("do_decals", True)
     n_swept = 0
     for s in segs:
         if s["internal"] or len(s["pts"]) < 2:
             continue
+        if s["road_idx"] in absorbed:
+            continue  # the plaza slab IS this footway's surface
         road = graph["roads"][s["road_idx"]]
         if road.get("tunnel"):
             continue  # underground — never rendered (app parity)
         # thread the merge annotations into the SegDesc for the sweep
         s["sidepaths"] = road.get("sidepaths")
         s["median_side"] = road.get("median_side")
-        road_md_i = profile.sweep_road(s, {"framed": params.get("framed", True)})
+        road_md_i = profile.sweep_road(s, {"framed": framed})
         geom.merge_meshdata(road_md, road_md_i)
         geom.merge_meshdata(mark_md, profile.markings(s))
+        # stop bars + zebras belong on the approach, on the ribbon that knows its
+        # own crowned graded surface — not inside the junction pad (§2.5)
+        geom.merge_meshdata(mark_md, profile.approach_markings(s, crossings))
+        if do_decals:
+            geom.merge_meshdata(decal_md, decals.build_decals(s))
         if s["bridge"]:
             geom.merge_meshdata(road_md, profile.bridge_piers(s, field.sample))
         n_swept += 1
     counts["roads"] = n_swept
     meshdata_to_object("Roads", road_md, subs["Roads"])
     meshdata_to_object("Markings", mark_md, subs["Roads"])
+    # separate object: decals are unlit-flat detail that an artist will want to
+    # hide, tweak or re-scatter without touching the carriageway itself
+    meshdata_to_object("Road Decals", decal_md, subs["Roads"])
+    counts["decals"] = len(decal_md["faces"])
 
     if graph.get("rails"):
         meshdata_to_object("Rails", _rail_meshdata(graph["rails"], field), subs["Roads"])
@@ -369,23 +662,46 @@ def build_scene(context, graph, params, progress=None):
     tick(60, "areas")
     area_md = geom.new_meshdata()
     water_md = geom.new_meshdata()
-    for a in graph["areas"]:
+    n_cut = 0
+    for ai, a in enumerate(graph["areas"]):
         kind = a["kind"]
         try:
             if kind == "water":
+                # water is a fixed level well under the road surface and rivers
+                # legitimately run beneath bridges — never cut it
                 verts3, tris = _subdivided_area(a["ring"], a.get("holes", []),
-                                                lambda x, y: WATER_SURFACE_Z, rounds=0)
+                                                lambda x, y: WATER_SURFACE_Z,
+                                                rounds=0)
                 target, mat = water_md, "water"
             elif kind == "plaza":
-                geom.add_prism(area_md, a["ring"], 0.0, 0.14, "curb", mat_top="paver",
-                               holes=a.get("holes", []))
+                # ride the ground the plaza actually stands on: an absolute
+                # 0.0 base floated (or buried) the slab on any relief, and sat
+                # coplanar with flat terrain. paved_z (no road sink) keeps the
+                # slab a clear PLAZA_H above any pedestrian street it swallows
+                # — in an old town the plaza polygon routinely covers them.
+                ring = a["ring"]
+                zs = [paved_z(x, y) for x, y in ring]
+                mean = sum(zs) / len(zs)
+                # a flat slab on the MEAN ground dips below the road at the
+                # high end; sit it on the highest ground it covers (capped, so
+                # one outlier vertex can't stilt the whole square into the air)
+                top = min(max(zs), mean + PLAZA_MAX_TILT) + PLAZA_H
+                geom.add_prism(area_md, ring, min(zs) - 1.2, top, "curb",
+                               mat_top="paver", holes=a.get("holes", []))
                 continue
             else:
-                z_off = AREA_Z.get(kind, 0.03)
+                # distinct lift per kind, plus a per-polygon nudge so two
+                # overlapping polygons of the SAME kind aren't coplanar either
+                z_off = (AREA_LIFT.get(kind, AREA_LIFT_DEFAULT)
+                         + (ai % 5) * AREA_LIFT_STEP)
                 verts3, tris = _subdivided_area(
                     a["ring"], a.get("holes", []),
-                    lambda x, y, zo=z_off: conformed_z(x, y) + zo)
+                    lambda x, y, zo=z_off: conformed_z(x, y) + zo,
+                    masked=paved_at)
                 target, mat = area_md, AREA_MAT.get(kind, "grass")
+                if not tris:
+                    n_cut += 1
+                    continue  # entirely under the road
         except Exception:
             continue  # one bad ring never kills the build
         base = len(target["verts"])
@@ -394,6 +710,7 @@ def build_scene(context, graph, params, progress=None):
             target["faces"].append([base + t[0], base + t[1], base + t[2]])
             target["mats"].append(mat)
     counts["areas"] = len(graph["areas"])
+    counts["areas_fully_paved"] = n_cut
     meshdata_to_object("Areas", area_md, subs["Areas"])
     meshdata_to_object("Water", water_md, subs["Areas"])
 
@@ -421,6 +738,14 @@ def build_scene(context, graph, params, progress=None):
                 base_z = field.sample(cx, cy)
             try:
                 b["look"] = recognizer.recognize(b, rec_ctx)
+                # Terraced neighbours share a party wall in OSM — both
+                # footprints run along the same line, so both emit a wall face
+                # there and the two are coplanar, back to back. That was 846 of
+                # 1856 contested pixels in test_flicker.py, the largest single
+                # source in the scene. Pulling every footprint in by
+                # BUILDING_INSET leaves a 4 cm cavity between neighbours:
+                # invisible at any distance, impossible to z-fight.
+                b = {**b, "ring": geom.offset_ring(b["ring"], -BUILDING_INSET)}
                 bmd = roofs.build_building(b, base_z)
             except Exception:
                 continue
@@ -523,9 +848,10 @@ def build_scene(context, graph, params, progress=None):
         # forest/park interior fill (hash scatter, 1/90 m² forest, cap 3000)
         if params.get("do_vegetation", True):
             fills = vegetation.plan_area_trees(
-                graph["areas"], veg_ctx, conformed_z, roads=graph["roads"])
+                graph["areas"], veg_ctx, conformed_z, roads=graph["roads"],
+                blocked=paved_at)
             for f in fills:
-                lift = AREA_Z.get(f["area_kind"], 0.03)
+                lift = AREA_LIFT.get(f["area_kind"], AREA_LIFT_DEFAULT)
                 placements.append({"template": f["species"],
                                    "pos": (f["x"], f["y"], f["z"] + lift),
                                    "rot_z": f["rot"], "scale": f["scale"]})
@@ -558,7 +884,20 @@ def build_scene(context, graph, params, progress=None):
     tick(94, "vegetation")
     if params.get("do_vegetation", True):
         veg_z = lambda x, y: conformed_z(x, y) + 0.04  # ride the lawn band top
-        inst = vegetation.plan_roadside(graph["roads"], veg_ctx, veg_z)
+
+        def verge_inset(road):
+            """Start the verge band where the road's own frame ends, so tufts
+            land on ground instead of being planted on (and growing through)
+            the footpath — and so `paved_at` doesn't just thin them away."""
+            fh = profile.frame_half(road.get("width") or 7.0, road.get("class"),
+                                    road.get("surface"), framed=framed,
+                                    bridge=road.get("bridge"),
+                                    at_junction=False)
+            return max(vegetation.VERGE_INSET,
+                       fh - float(road.get("width") or 7.0) / 2.0 + 0.35)
+
+        inst = vegetation.plan_roadside(graph["roads"], veg_ctx, veg_z,
+                                        blocked=paved_at, inset_of=verge_inset)
         grass = [i for i in inst if i["kind"] == "grass"]
         shrubs = [i for i in inst if i["kind"] == "shrub"]
         meshdata_to_object("Verge Grass", vegetation.grass_meshdata(grass),
@@ -568,33 +907,80 @@ def build_scene(context, graph, params, progress=None):
         counts["grass_tufts"] = len(grass)
         counts["verge_shrubs"] = len(shrubs)
 
-    # 9. export payload on the scene
+    # 9. photoreal pass: edge bevel + sun/sky/atmosphere + view grade
+    tick(95, "lighting")
+    if params.get("edge_bevel", True):
+        n_bev = 0
+        for name in BEVEL_TARGETS:
+            coll = subs.get(name)
+            for obj in (coll.objects if coll else ()):
+                if add_edge_bevel(obj) is not None:
+                    n_bev += 1
+        counts["bevelled"] = n_bev
+    preset = params.get("lighting", "GOLDEN")
+    if preset and str(preset).upper() != "NONE":
+        cfg = lighting.apply(context, preset, radius=radius,
+                             fog=params.get("atmosphere", True))
+        counts["lighting"] = f"{preset} sun {cfg['elevation']:+.0f}deg"
+
+    # 10. export payload on the scene + depth-buffer hygiene
     tick(97, "export data")
+    setup_view_clipping(radius)
+    counts["look"] = (f"wet {look['wetness']:.2f} macro {look['macro']:.2f} "
+                      f"wear {look['wear']:.2f}")
     context.scene["cb_export"] = json.dumps(
         _export_payload(graph, solve, radius), separators=(",", ":"))
     return counts
 
 
 def _export_payload(graph, solve, radius):
-    roads_out = []
+    # waysplit cuts one OSM way into parts at every junction node; the game
+    # contract wants one road per OSM way, so parts are stitched back together
+    # here (they are adjacent and in order, and share their cut vertex).
+    groups = []
+    index = {}
     for i, r in enumerate(graph["roads"]):
-        cum = geom.arc_lengths(r["pts"])
-        try:
-            prof = solve.profile(i, cum)
-        except Exception:
-            prof = [0.0] * len(r["pts"])
-        drivable = r["class"] not in overpass.NON_DRIVABLE
+        key = r.get("parent_id", r.get("id"))
+        gi = index.get(key)
+        if gi is None:
+            index[key] = len(groups)
+            groups.append([i])
+        else:
+            groups[gi].append(i)
+
+    roads_out = []
+    for members in groups:
+        members.sort(key=lambda i: graph["roads"][i].get("part", 0))
+        head = graph["roads"][members[0]]
+        pts, prof = [], []
+        for i in members:
+            r = graph["roads"][i]
+            cum = geom.arc_lengths(r["pts"])
+            try:
+                zs = list(solve.profile(i, cum))
+            except Exception:
+                zs = [0.0] * len(r["pts"])
+            skip = 1 if (pts and r["pts"] and pts[-1] == r["pts"][0]) else 0
+            pts.extend(r["pts"][skip:])
+            prof.extend(zs[skip:])
+        if len(prof) < len(pts):
+            prof += [prof[-1] if prof else 0.0] * (len(pts) - len(prof))
+        total = geom.arc_lengths(pts)[-1] if len(pts) >= 2 else 0.0
+        drivable = head["class"] not in overpass.NON_DRIVABLE
         roads_out.append({
-            "id": f"road_{r['id']}", "name": r.get("name"), "class": r["class"],
-            "drivable": drivable, "width_m": round(r["width"], 2),
-            "lanes": r.get("lanes") or 0,
-            "oneway": bool(r.get("oneway")), "roundabout": bool(r.get("roundabout")),
-            "bridge": bool(r.get("bridge")), "tunnel": bool(r.get("tunnel")),
-            "maxspeed": r.get("maxspeed"),
-            "surface": r.get("surface") or SURFACE_EXPORT.get(r["class"], "asphalt-worn"),
-            "length_m": round(cum[-1] if cum else 0.0, 2),
+            "id": f"road_{head.get('parent_id', head['id'])}",
+            "name": head.get("name"), "class": head["class"],
+            "drivable": drivable, "width_m": round(head["width"], 2),
+            "lanes": head.get("lanes") or 0,
+            "oneway": bool(head.get("oneway")),
+            "roundabout": bool(head.get("roundabout")),
+            "bridge": bool(head.get("bridge")), "tunnel": bool(head.get("tunnel")),
+            "maxspeed": head.get("maxspeed"),
+            "surface": head.get("surface") or SURFACE_EXPORT.get(head["class"],
+                                                                 "asphalt-worn"),
+            "length_m": round(total, 2),
             "centerline": [[round(p[0], 2), round(z, 2), round(-p[1], 2)]
-                           for p, z in zip(r["pts"], prof)],
+                           for p, z in zip(pts, prof)],
         })
     buildings_out = []
     for b in graph["buildings"]:

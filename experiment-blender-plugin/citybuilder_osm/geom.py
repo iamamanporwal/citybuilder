@@ -94,6 +94,67 @@ def offset_polyline(pts, d: float):
     return out
 
 
+def offset_ring(ring, d: float):
+    """Offset a CLOSED ring by d, mitred; positive d moves it OUTWARD (CCW ring).
+
+    Unlike scaling a ring about its centroid, every edge moves by exactly d, so
+    a 60 x 10 m building shrinks by d on all four sides rather than by 6d on its
+    ends. Used to pull building footprints in by a couple of centimetres:
+    terraced neighbours share a party wall in OSM, which renders as two coplanar
+    back-to-back faces and was the single largest source of on-screen z-fighting
+    (specs/roads-v3-junctions-and-surfaces.md §1.3).
+
+    Degenerate results (self-intersection on a ring narrower than 2|d|, or an
+    area collapse) return the input unchanged — the caller keeps a valid ring.
+    """
+    n = len(ring)
+    if n < 3 or abs(d) < 1e-9:
+        return list(ring)
+    sign = 1.0 if ring_area_signed(ring) >= 0 else -1.0
+    out = []
+    for i in range(n):
+        p_prev = ring[(i - 1) % n]
+        p = ring[i]
+        p_next = ring[(i + 1) % n]
+        ax, ay = p[0] - p_prev[0], p[1] - p_prev[1]
+        bx, by = p_next[0] - p[0], p_next[1] - p[1]
+        la, lb = math.hypot(ax, ay), math.hypot(bx, by)
+        if la < 1e-12 or lb < 1e-12:
+            out.append(p)
+            continue
+        ax, ay, bx, by = ax / la, ay / la, bx / lb, by / lb
+        # outward normal of a CCW ring edge is the RIGHT normal (dy, -dx)
+        n1 = (ay * sign, -ax * sign)
+        n2 = (by * sign, -bx * sign)
+        mx, my = n1[0] + n2[0], n1[1] + n2[1]
+        ml = math.hypot(mx, my)
+        if ml < 1e-9:                      # 180° spike
+            out.append(p)
+            continue
+        mx, my = mx / ml, my / ml
+        cos_half = max(0.35, mx * n1[0] + my * n1[1])   # clamp miter to ~2.9x
+        out.append((p[0] + mx * d / cos_half, p[1] + my * d / cos_half))
+    # Degeneracy test: a valid offset keeps every edge parallel AND pointing the
+    # same way. When |d| exceeds half the local width the polygon turns inside
+    # out — its area and winding can both survive that (a 10 m square inset by
+    # 9 m becomes a CCW 8 m square), but its edges reverse, so this is the test
+    # that actually catches it.
+    for i in range(n):
+        j = (i + 1) % n
+        ix, iy = ring[j][0] - ring[i][0], ring[j][1] - ring[i][1]
+        ox, oy = out[j][0] - out[i][0], out[j][1] - out[i][1]
+        if math.hypot(ix, iy) < 1e-12:
+            continue
+        if ix * ox + iy * oy < 0.0:
+            return list(ring)
+    a0, a1 = ring_area_m2(ring), ring_area_m2(out)
+    if a1 < 0.25 * a0 or a1 <= 0.0:
+        return list(ring)                  # the offset ate the polygon
+    if (ring_area_signed(out) >= 0) != (ring_area_signed(ring) >= 0):
+        return list(ring)                  # winding flipped: self-intersected
+    return out
+
+
 def buffer_polyline(pts, width: float):
     """Centerline → closed ring of full `width` (waterways, simple ribbons)."""
     if len(pts) < 2:
@@ -494,3 +555,45 @@ def offset_polyline_var(pts, dists):
         d = dists[i]
         out.append((pts[i][0] + nx * d * scale, pts[i][1] + ny * d * scale))
     return out
+
+
+# ============================================================================
+# Self-tests — python3 geom.py (no bpy; mathutils paths are Blender-only)
+# ============================================================================
+if __name__ == "__main__":
+    # ---- offset_ring: every EDGE moves by d, not every vertex by k*d --------
+    sq = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)]
+    inner = offset_ring(sq, -1.0)
+    assert len(inner) == 4
+    for p, q in zip(inner, [(1.0, 1.0), (9.0, 1.0), (9.0, 9.0), (1.0, 9.0)]):
+        assert abs(p[0] - q[0]) < 1e-9 and abs(p[1] - q[1]) < 1e-9, (p, q)
+    outer = offset_ring(sq, 0.5)
+    assert abs(ring_area_m2(outer) - 121.0) < 1e-9, ring_area_m2(outer)
+
+    # a long thin block shrinks by d on ALL sides (the centroid-scale bug)
+    strip = [(0.0, 0.0), (60.0, 0.0), (60.0, 10.0), (0.0, 10.0)]
+    ins = offset_ring(strip, -0.02)
+    xs = [p[0] for p in ins]
+    ys = [p[1] for p in ins]
+    assert abs(min(xs) - 0.02) < 1e-9 and abs(max(xs) - 59.98) < 1e-9
+    assert abs(min(ys) - 0.02) < 1e-9 and abs(max(ys) - 9.98) < 1e-9
+
+    # winding-independent: a CW ring insets inward too
+    cw = list(reversed(sq))
+    ins_cw = offset_ring(cw, -1.0)
+    assert abs(ring_area_m2(ins_cw) - 64.0) < 1e-9, ring_area_m2(ins_cw)
+
+    # degenerate guards: over-inset returns the input, not a flipped polygon
+    assert offset_ring(sq, -9.0) == sq, "collapse must return the input"
+    assert offset_ring(sq, 0.0) == sq
+    assert offset_ring([(0.0, 0.0), (1.0, 0.0)], -0.1) == [(0.0, 0.0), (1.0, 0.0)]
+
+    # an L-shaped (concave) ring stays valid and loses area
+    L = [(0.0, 0.0), (20.0, 0.0), (20.0, 8.0), (8.0, 8.0), (8.0, 20.0),
+         (0.0, 20.0)]
+    Li = offset_ring(L, -0.5)
+    assert len(Li) == len(L)
+    assert 0.7 * ring_area_m2(L) < ring_area_m2(Li) < ring_area_m2(L)
+    assert (ring_area_signed(Li) > 0) == (ring_area_signed(L) > 0)
+    print("geom.offset_ring OK (edge-parallel, winding-safe, degenerate-safe)")
+    print("ALL geom self-tests passed")

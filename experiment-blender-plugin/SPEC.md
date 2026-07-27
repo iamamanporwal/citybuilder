@@ -123,7 +123,7 @@ solve(roads, field) -> Solve
 ## roadnet.py
 
 ```python
-build_network(roads, solve) -> {"segments": [SegDesc], "junctions": [JunctionDesc]}
+build_network(roads, solve, framed=True) -> {"segments": [SegDesc], "junctions": [JunctionDesc]}
 
 SegDesc = {
   "road_idx", "cls", "width", "lanes", "oneway", "bridge", "layer", "name", "surface",
@@ -140,21 +140,43 @@ JunctionDesc = {
   "arms": [{"p": (x,y),   # trimmed mouth point ON the segment centerline
             "dir": (dx,dy),  # unit vector pointing AWAY from the junction
             "width", "cls", "seg_idx": int, "end": 0|1,
-            "crosswalk": bool}],  # cls != motorway and width >= 5
+            "crosswalk": bool,      # cls != motorway and width >= 5
+            "curb_w", "foot_w",     # profile.frame_widths for this arm's class
+            "z": float}],           # ribbon surface height AT the mouth
   "degree": int,
 }
 
 # Rules: junction = canonical node with degree >= 3, or any cluster; degree-2 nodes are
 # junctions ONLY if NOT a pass-through joint (pass-through: dot(dirA, dirB) <= −0.866 and
-# width ratio <= 1.35 → no junction, no trim). Trim distance from node center =
-# max(radius * 0.72, width_of_arm * 0.55); clusters: distance from cluster centroid to
-# member node + 0.4 + arm width*0.55. Dead ends: no trim. If a segment is shorter than
-# its total trims, mark internal (pad covers it).
+# width ratio <= 1.35 → no junction, no trim). Dead ends: no trim.
+#
+# Trim distance from node center (v0.8 — frame-aware, PLAN §4.1):
+#   base   = max(radius * 0.72, arm width * 0.55)          ("Lego rule")
+#            clusters: centroid→member distance + 0.4 + arm width * 0.55
+#   wedge  = for each CCW-adjacent arm pair (a, b), intersect a's LEFT frame edge with
+#            b's RIGHT frame edge, both offset by profile.frame_half(); each arm takes
+#            its own intersection distance + FRAME_CLEAR 0.15. Near-parallel pairs
+#            (|dir_a × dir_b| < 0.12) are through pairs and contribute nothing.
+#            Capped at SKEW_TRIM_CAP 2.8 × the wider frame half. Cluster-internal
+#            edges are excluded from the CCW walk (they render no ribbon).
+#   trim   = max(base, wedge + centroid offset)
+#   Short blocks: if less than MIN_KEEP 2.5 m of ribbon would survive, scale the
+#   wedge SURPLUS back (never below base) so blocks don't vanish into holes.
+#   framed=False → frame_half is the carriageway half, i.e. the pre-v0.8 behaviour.
+# If a segment is shorter than its total trims, mark internal (pad covers it).
 ```
 
 ## profile.py
 
 ```python
+frame_widths(cls, surface=None, framed=True, bridge=False) -> (curbW, vergeW, footW)
+frame_half(width, cls, surface=None, framed=True, bridge=False, at_junction=True) -> m
+# THE authority on how much ground a finished road occupies: half + 0.05 reveal + curb
+# (+ tree-lawn, dropped when at_junction since §2 tapers it to 0 at a mouth) + footpath.
+# Frameless classes / bridges / framed=False → just the carriageway half. Consumed by
+# roadnet (junction trims), junctions (corner band widths) and build (pavement mask,
+# verge inset) so all four agree on one number.
+
 sweep_road(seg: SegDesc, opts=None) -> MeshData
 # Framed cross-section per specs/framed-roads.md §1–2, §6–7: asphalt (with crown 2%,
 # superelevation, 6 m end fade), 0.05 reveal, curb (top +0.16, faces down to −0.35),
@@ -163,6 +185,15 @@ sweep_road(seg: SegDesc, opts=None) -> MeshData
 # parapets (1.05 m) instead. UVs: v = metres along, u = metres across strip.
 # Materials: asphalt|asphalt_old (surface=cobble → paver), curb, grass (lawn),
 # sidewalk (footpath), concrete (skirts/fascia).
+
+lane_count(seg) -> int
+lane_boundaries(seg) -> [lateral metres from the centreline]
+# v0.9 lane graph. lane_count trusts the OSM `lanes` tag only as far as the
+# asphalt allows: min(tagged or width/LANE_W, width // LANE_MIN_W 2.6, LANE_MAX 8)
+# — `lanes=6` on a 5 m residential street is common and used to be believed.
+# Boundaries EXCLUDE the carriageway edges and the centreline: a oneway divides
+# the whole width into n lanes, a two-way divides each half into n//2, so the
+# centre always lands on 0 and the pattern stays symmetric.
 
 markings(seg: SegDesc) -> MeshData
 # Per specs/framed-roads.md §4 at +0.055 above surface: centre dashed 3/9 m 0.16 wide
@@ -178,27 +209,57 @@ bridge_piers(seg: SegDesc, ground_z) -> MeshData
 ## junctions.py
 
 ```python
-build_junction(j: JunctionDesc) -> MeshData
-# Pad: convex hull of arm mouth corners (each arm: p ± normal(dir)·(width/2 + 0.05)),
-# rounded fillet clamp(maxW*0.45, 2, 7) (geom.round_polygon-style, implement locally),
-# at z + 0.015 (above road ends so no z-fight), mat asphalt_old.
-# Corner curb+sidewalk bands between adjacent arms (kit arc method, 6 segs, skip when
-# arms > 2.7 rad apart): curb strip (0.4 w, +0.16) then footpath (2.4 w, +0.16), skirt
-# down −0.35, mats curb/sidewalk. Skip band if any point lands inside an arm mouth.
-# Crosswalks per arm where arm.crosswalk: zebra stripes 1.6 m inward from mouth,
-# spacing 1.6, stripe 2.2×0.8, at z+0.07, mat marking_white.
-# Stop lines on trunk/primary/secondary/tertiary arms: 3.15 m in, 0.6 thick, half width
-# (driving side, right-hand traffic), z+0.07.
+build_junction(j: JunctionDesc) -> MeshData     # v0.8 junction kit, PLAN §4.1
+
+pad_plane(j) -> f(x, y) -> z
+# Least-squares plane through the arm mouth heights (arm["z"]), re-centred on their
+# mean, gradient clamped to 12 %. < 3 arms fit exactly; no arm heights → flat j["z"].
+# EVERY height below is relative to this plane, not to a flat disc.
+
+pad_layout(j) -> {"ring", "spans", "wedges", "arms"}
+# arms sorted CCW by bearing. ring = per arm [right mouth corner, left mouth corner]
+# then that corner's points, where a mouth corner is p ∓ perp(dir)·(width/2 + 0.05) —
+# the +0.05 is profile.REVEAL_W so the pad edge IS the ribbon's curb face.
+# Corner points = the osm2streets wedge (a's LEFT edge × b's RIGHT edge; None for a
+# through pair → straight edge) filleted with radius clamp(0.42·min(width), 1.2, 6)
+# over 5 bezier segs. Mouth corners are never filleted (the ribbon butts against them).
+# A 4-way therefore yields a PLUS with rounded inner corners, not a hull blob.
+# spans[k] = the polyline from arms[k]'s LEFT mouth corner to arms[k+1]'s RIGHT one.
+# wedges[k] = the raw (unfilleted) corner point, for marking throat depth.
+# < 2 arms, or a walk that self-crosses (area <= 0) → rounded octagon fallback.
+
+# Pad: tessellate ring at plane + 0.015, planar world UVs, mat asphalt_old.
+# Corner bands: each span offset OUTWARD (right of the CCW span) by curb_w, then by
+# curb_w + foot_w, both lerped along the span from arm a's profile.frame_widths to
+# arm b's — so both ends meet their ribbon exactly. Emit: kerb face (pad→+0.16, mat
+# curb), kerb top (mat curb), footpath (mat sidewalk), outer skirt down to −0.35 (mat
+# concrete). Two frameless arms (curb_w = foot_w = 0) → bare pad, no bands.
+# Markings ride the SAME plane at +0.07 and sit INSIDE the pad (negative station from
+# the mouth), sized to the arm's throat depth = distance from the mouth to the nearest
+# flanking raw wedge:
+#   stop bar   — trunk/primary/secondary/tertiary, centre 0.38 m in, 0.6 thick,
+#                quarter-width on the driving side (−perp, right-hand traffic),
+#                needs depth >= 0.9
+#   crosswalk  — arm.crosswalk only; band length min(2.2, depth − 1.0), placed just
+#                past the stop bar (STOP_ZONE 0.75); stripes max(3, floor((w−2)/1.6))
+#                at pitch 1.6, each 0.8 wide; skipped when the band would be < 1.2 m
 ```
 
 ## terrain.py
 
 ```python
-build_terrain(field, radius, corridors, quality) -> MeshData
-# corridors: [{"pts", "elev", "half", "pave": 4.0}] from non-bridge non-internal SegDescs.
+build_terrain(field, radius, corridors, quality, sink=0.0) -> MeshData
+make_conform_sampler(field, corridors, sink=0.0) -> f(x, y) -> z
+# corridors: [{"pts", "elev", "half", "pave": 4.0}] from non-bridge non-internal SegDescs,
+# PLUS one degenerate disc per junction (pts = [center, center], half = arm reach + 1,
+# pave 2) — the pad is wider than any of its arms' corridors.
 # Grid cell by quality: high 4, med 6, low 10 (m); extent ±radius*1.25.
 # Vertex z = conform(field.sample) per specs §C road-conform (SHOULDER 14, cubic
-# smoothstep, largest-w wins). attrs["rock"] per face = clamp(slope/0.7, 0, 1).
+# smoothstep, largest-w wins) MINUS sink·w. build.py passes ROAD_SINK 0.18: conforming
+# to exactly the road elevation left ground and asphalt edge coplanar (the crown is 0 at
+# the kerbs) and that z-fight is the on-road texture flicker. The road skirt runs to
+# −0.35, so the sink never shows; it fades out with the same shoulder weight.
+# attrs["rock"] per face = clamp(slope/0.7, 0, 1).
 # mat terrain. Skip faces fully inside water rings is NOT needed (riverbed shows through).
 ```
 
@@ -218,6 +279,65 @@ build_building(b, base_z) -> MeshData
 # Complex/concave footprints always fall back to flat. Facade UVs: u = metres along
 # wall loop, v = metres up FROM BASE. attrs["tint"] = geom.hash01(b["id"]) on all faces.
 # mats: building_wall walls, roof_* roofs.
+```
+
+## decals.py  (v0.9, pure)
+
+```python
+build_decals(seg: SegDesc) -> MeshData
+# Road-surface detail scattered on one carriageway: manhole covers (12-gon,
+# r 0.32), gutter gullies (0.45x0.30 at the kerb), trench reinstatements
+# (mat road_patch), tarred crack seams (mat tar_seam, full width, slightly
+# skewed), braking rubber in the wheel paths (mat tyre_scuff).
+# Placement: deterministic FNV-1a hash of (road_idx, kind, index) at a mean
+# spacing per kind with a per-station accept rate, so density reads irregular.
+# Skipped for: internal/bridge segs, classes outside DECAL_CLASSES (paths,
+# service, pedestrian), paver/cobble surfaces, segments < 14 m, and within
+# JUNCTION_CLEAR 1.5 m of a trimmed mouth.
+# Height: every vertex goes through the SAME crown/superelevation formula as
+# profile._surf_z (positive-LEFT laterals — a mirrored convention looks perfect
+# on straights and floats edge decals on curves), + DECAL_LIFT 0.022, which is
+# below profile.Y_MARK 0.055 so paint always wins an overlap.
+# UVs are metres from each decal's centre, so materials are metre-true.
+```
+
+## lighting.py  (v0.9, bpy)
+
+```python
+apply(context, preset="GOLDEN", radius=500, fog=True,
+      sun_elevation=None, sun_rotation=None) -> cfg
+clear(scene=None)
+sun_vector(elevation_deg, rotation_deg) -> Vector   # scene → sun
+# Rebuilds (never stacks) collection "CityBuilder Lighting":
+#   world  — Sky Texture, physical model, sun_disc OFF (the lamp is the sun)
+#   sun    — SUN lamp whose local −Z is −sun_vector, warmed as elevation drops
+#   fog    — box (radius*1.6, z −80..320) with a Volume Scatter whose density
+#            is height-ramped via Generated z (full at ground, 0 by ~168 m)
+#   view   — AgX + a contrast look + exposure; EEVEE raytracing/shadow/volume
+# `haze` in PRESETS is OPTICAL DEPTH ACROSS ONE RADIUS, not density:
+# density = haze / max(120, radius). A fixed density tuned on a 250 m fixture
+# white-outs an 800 m city.
+# Presets: GOLDEN | NOON | OVERCAST | NIGHT. Every sky/EEVEE knob is probed
+# (Blender 5.2 renamed NISHITA → MULTIPLE_SCATTERING and dust_ → aerosol_
+# density), so an API change degrades the look, never the build.
+```
+
+## matlib.py — global look dials  (v0.9)
+
+```python
+set_look(wetness=, macro=, wear=) -> dict     # each clamped 0..1
+look_key() -> str                             # stamp stored on mat["cb_look"]
+# These change the node GRAPH, so get() rebuilds a cached material whose stamp
+# differs — otherwise moving a slider and rebuilding renders the old look.
+#   wetness  puddle mask (low-freq noise, floods wider as it rises) → roughness
+#            0.055 + albedo x0.55, damp sheen elsewhere, IOR 1.42
+#   macro    ~80 m brightness field multiplied onto every ground albedo; hides
+#            the texture repeat at the grazing angles a driver camera uses
+#   wear     scales paint erosion (max 45 % of the line blended to asphalt)
+# Ground keys MUST carry `rough_min` in _PHOTO_SPECS: a photo roughness map dips
+# below 0.5, and a near-horizontal band at 1.6 m is all grazing angle, so the
+# surface Fresnel-mirrors the sky (the tree-lawn rendered as a white stripe).
+# The self-test fails if any ground key ships without one.
 ```
 
 ## props_gen.py

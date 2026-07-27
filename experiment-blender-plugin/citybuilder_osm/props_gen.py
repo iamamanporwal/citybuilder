@@ -158,6 +158,64 @@ def _sphere(md, cx, cy, cz, rx, ry, rz, mat):
     return md
 
 
+def _hash01(seed):
+    """Deterministic [0,1) from an integer — no random, no time."""
+    x = (int(seed) * 2654435761) & 0xFFFFFFFF
+    x ^= (x >> 13)
+    x = (x * 1274126177) & 0xFFFFFFFF
+    return ((x ^ (x >> 16)) & 0xFFFFFFFF) / 4294967296.0
+
+
+def _canopy(md, cx, cy, cz, rx, ry, rz, n, seed, card=1.5, mat="leaf_card",
+            z_min=None):
+    """Foliage cluster: n alpha leaf cards on a jittered ellipsoid.
+
+    Replaces the smooth `leaves` ellipsoids. A flat-shaded blob of uniform
+    green is the loudest procedural tell at street level; crossed alpha cards
+    give a ragged silhouette and light through the canopy, and cost FEWER
+    faces than the subdivided octahedron did (n quads vs 32 tris).
+
+    Cards are axis-crossed in pairs so the canopy never disappears edge-on.
+    attrs "tint" (per-card colour jitter) and "dry" are written for the
+    leaf_card material.
+    """
+    tints = md["attrs"].setdefault("tint", [0.0] * len(md["faces"]))
+    drys = md["attrs"].setdefault("dry", [0.0] * len(md["faces"]))
+    if md["uvs"] is None:
+        md["uvs"] = [None] * len(md["faces"])
+    uv = [(0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)]
+    for i in range(n):
+        h1 = _hash01(seed * 977 + i * 31 + 1)
+        h2 = _hash01(seed * 977 + i * 31 + 2)
+        h3 = _hash01(seed * 977 + i * 31 + 3)
+        h4 = _hash01(seed * 977 + i * 31 + 4)
+        # even-ish spread over the sphere, then jittered
+        v = 2.0 * ((i + 0.5) / n) - 1.0
+        v = max(-0.96, min(0.96, v + (h1 - 0.5) * 0.35))
+        th = i * 2.39996 + (h2 - 0.5) * 0.9        # golden-angle spiral
+        r = math.sqrt(max(0.0, 1.0 - v * v))
+        px = cx + rx * r * math.cos(th)
+        py = cy + ry * r * math.sin(th)
+        pz = cz + rz * v
+        s = card * (0.72 + 0.55 * h3)
+        if z_min is not None:      # keep low foliage (shrubs) out of the ground
+            pz = max(pz, z_min + s / 2.0)
+        yaw = th + (h4 - 0.5) * 1.2
+        ca, sa = math.cos(yaw), math.sin(yaw)
+        for ax, ay in ((ca, sa), (-sa, ca)):       # crossed pair
+            hx, hy = ax * s / 2.0, ay * s / 2.0
+            base = len(md["verts"])
+            md["verts"].extend((
+                (px - hx, py - hy, pz - s / 2.0), (px + hx, py + hy, pz - s / 2.0),
+                (px + hx, py + hy, pz + s / 2.0), (px - hx, py - hy, pz + s / 2.0)))
+            md["faces"].append([base, base + 1, base + 2, base + 3])
+            md["mats"].append(mat)
+            md["uvs"].append(uv)
+            tints.append(h3)
+            drys.append(0.0)
+    return md
+
+
 def _plate(md, angles, radius, zc, y, mat):
     """Flat sign plate in the XZ plane at depth y, normal −Y (confronts the
     driver once placement rotates stop/give-way by dir+π). Increasing angles
@@ -267,39 +325,60 @@ def _tpl_bench():
     return md
 
 
+# Foliage is built from alpha leaf cards (matlib "leaf_card") on a shell, plus a
+# small solid core so the crown still reads as a mass at distance and never goes
+# see-through edge-on.
+#
+# The core MUST stay inside the cards' inner reach (shell radius − half the
+# largest card). A core that pokes through the card shell interpenetrates it,
+# and dithered alpha then flips those pixels between core and card as the camera
+# moves — measured as the single worst flicker pair in the scene before this was
+# tightened. CORE_CLEAR is the margin.
+CORE_CLEAR = 0.12
+
+
+def _core_r(shell, card, floor=0.18):
+    """Largest core radius that stays clear of a card shell (see above)."""
+    return max(floor, shell - card * 1.27 / 2.0 - CORE_CLEAR)
+
+
 def _tpl_tree():
     md = geom.new_meshdata()
     # 8-seg tapered trunk h2.2 r0.18 (top pinched to 0.11)
     _ring_stack(md, [(0.0, 0.18), (2.2, 0.11)], "bark")
-    # two stacked icosphere-ish crowns, main r1.6 centred at 3.2
-    _sphere(md, 0.0, 0.0, 3.2, 1.6, 1.6, 1.6, "leaves")
-    _sphere(md, 0.0, 0.0, 4.35, 1.15, 1.15, 1.05, "leaves")
+    r = _core_r(1.45, 1.7)
+    _sphere(md, 0.0, 0.0, 3.3, r, r, r * 0.93, "leaves")      # opacity core
+    _canopy(md, 0.0, 0.0, 3.3, 1.45, 1.45, 1.35, 16, seed=11, card=1.7)
     return md
 
 
 def _tpl_shrub():
     md = geom.new_meshdata()
-    # r0.8 blob centred at 0.56 — vertical radius squashed to 0.56 so the
-    # bottom sits exactly at z=0 instead of dipping below ground
-    _sphere(md, 0.0, 0.0, 0.56, 0.8, 0.8, 0.56, "leaves")
+    # bottom sits at z=0; a squat card cluster instead of the old green blob
+    r = _core_r(0.60, 0.95)
+    _sphere(md, 0.0, 0.0, 0.50, r, r, min(r, 0.40), "leaves")
+    _canopy(md, 0.0, 0.0, 0.62, 0.60, 0.60, 0.30, 7, seed=23, card=0.95,
+            z_min=0.0)
     return md
 
 
 def _tpl_tree_columnar():
-    """Cypress/poplar: short trunk + one tall narrow ellipsoid + tip."""
+    """Cypress/poplar: short trunk + a tall narrow card column."""
     md = geom.new_meshdata()
     _ring_stack(md, [(0.0, 0.13), (1.2, 0.10)], "bark")
-    _sphere(md, 0.0, 0.0, 4.0, 0.85, 0.85, 2.9, "leaves")
-    _sphere(md, 0.0, 0.0, 7.1, 0.42, 0.42, 0.85, "leaves")
+    r = _core_r(0.58, 1.05)
+    _sphere(md, 0.0, 0.0, 4.2, r, r, 2.2, "leaves")
+    _canopy(md, 0.0, 0.0, 4.4, 0.58, 0.58, 2.9, 18, seed=37, card=1.05)
     return md
 
 
 def _tpl_tree_broad():
-    """Plane/oak: thicker trunk + wide flattened crown."""
+    """Plane/oak: thicker trunk + a wide flattened crown."""
     md = geom.new_meshdata()
     _ring_stack(md, [(0.0, 0.24), (2.6, 0.15)], "bark")
-    _sphere(md, 0.0, 0.0, 3.7, 2.4, 2.4, 1.35, "leaves")
-    _sphere(md, 0.7, 0.4, 4.5, 1.5, 1.5, 0.95, "leaves")
+    r = _core_r(2.25, 2.0)
+    _sphere(md, 0.0, 0.0, 3.9, r, r, min(r, 0.95), "leaves")
+    _canopy(md, 0.0, 0.0, 3.9, 2.25, 2.25, 1.30, 22, seed=53, card=2.0)
     return md
 
 
@@ -630,8 +709,36 @@ if __name__ == "__main__":
     _col_r = max(math.hypot(v[0], v[1]) for v in _col["verts"])
     _brd_h = max(v[2] for v in _brd["verts"])
     _brd_r = max(math.hypot(v[0], v[1]) for v in _brd["verts"])
-    assert _col_h > 7.0 and _col_r < 1.0, (_col_h, _col_r)
-    assert _brd_h < 6.0 and _brd_r > 2.0, (_brd_h, _brd_r)
+    # Silhouettes are compared to EACH OTHER: alpha leaf cards stick out past
+    # the placement ellipsoid, so absolute radii moved when foliage stopped
+    # being smooth blobs — the species contrast is the invariant that matters.
+    assert _col_h > 7.0 and _brd_h < 7.0, (_col_h, _brd_h)
+    assert _col_h > _brd_h * 1.15, (_col_h, _brd_h)
+    assert _col_r < _brd_r * 0.55, (_col_r, _brd_r)
+    assert _brd_r > 2.0, _brd_r
+    # every crown is built from two-sided alpha cards, not a solid blob
+    for _name, _t in (("tree", _tree), ("columnar", _col), ("broad", _brd)):
+        assert _t["mats"].count("leaf_card") >= 12, (_name,
+                                                     _t["mats"].count("leaf_card"))
+        assert len(_t["attrs"]["tint"]) == len(_t["faces"]), _name
+        assert len(_t["attrs"]["dry"]) == len(_t["faces"]), _name
+        assert len(_t["uvs"]) == len(_t["faces"]), _name
+    # the opacity core must stay INSIDE the card shell: a core that pokes
+    # through interpenetrates the cards, and dithered alpha then flips those
+    # pixels between core and card on any camera move (worst flicker pair
+    # measured by test_flicker.py before this was tightened)
+    for _name, _t, _shell, _card in (("tree", _tree, 1.45, 1.7),
+                                     ("columnar", _col, 0.58, 1.05),
+                                     ("broad", _brd, 2.25, 2.0),
+                                     ("shrub", TEMPLATES["shrub"](), 0.60, 0.95)):
+        _core = [v for v, f, m in ((v, f, m) for f, m in zip(_t["faces"], _t["mats"])
+                                   for v in f) if m == "leaves"]
+        if not _core:
+            continue
+        _rmax = max(math.hypot(_t["verts"][i][0], _t["verts"][i][1])
+                    for i in set(_core))
+        assert _rmax <= _shell - _card * 1.27 / 2.0 - CORE_CLEAR + 1e-6 \
+            or _rmax <= 0.19, (_name, _rmax, _shell)
     assert _cat("tree_columnar") == _cat("tree_broad") == "tree"
     # sign plates confront −Y
     for _tpl in ("stop_sign", "give_way", "speed_sign"):

@@ -44,6 +44,35 @@ EDGE_LINE_W = 0.10          # §4 motorway/trunk edge line width
 EDGE_LINE_INSET = 0.3       # edge lines at ±(half - 0.3)
 DOUBLE_SOLID_OFF = 0.18     # §4 double-solid ribbons at lateral ±0.18 ...
 DOUBLE_SOLID_W = 0.12       # ... each 0.12 wide
+# --- lane graph (v0.9) -------------------------------------------------------
+# The centre line alone was the only thing painted on a two-way street, so a
+# 4-lane arterial read as one enormous lane. Interior lane boundaries now get
+# their own dashed line and the wider classes get edge lines.
+LANE_W = 3.4                # nominal lane width; the `lanes` fallback divisor
+LANE_MIN_W = 2.6            # never split a carriageway into lanes below this
+LANE_MAX = 8                # sanity cap on the OSM `lanes` tag
+LANE_DASH_W = 0.14          # lane separators are slightly finer than the centre
+EDGE_LINE_CLASSES = ("motorway", "trunk", "primary", "secondary")
+# --- junction approach markings (roads-v3 §2.5) -------------------------------
+# A stop bar and a zebra belong on the APPROACH, before the junction, not inside
+# the pad: that is where they are in the world, and the ribbon knows its own
+# crowned, graded surface so the paint lands on it exactly. The v0.8 numbers also
+# painted a zebra that covered 4.8 m of a 7 m road (stripe count max(3,
+# (w-2)/1.6) at 1.6 m pitch) and a stop bar over a quarter of it.
+ZEBRA_DEPTH = 3.0        # metres along travel (2.4-4 m is the real range)
+ZEBRA_STRIPE_W = 0.5     # stripe width across travel
+ZEBRA_PITCH = 1.0        # stripe + gap
+ZEBRA_EDGE_CLEAR = 0.3   # bare asphalt left at each kerb
+ZEBRA_SET_BACK = 0.4     # zebra's near edge, metres from the junction mouth
+STOP_BAR_T = 0.5         # stop bar thickness along travel
+STOP_BAR_GAP = 1.0       # clear gap between the stop bar and the zebra
+STOP_CENTRE_CLEAR = 0.15  # bar stops this short of the centre line
+STOP_KERB_CLEAR = 0.2    # ... and this short of the carriageway edge
+STOP_CLASSES = ("motorway", "trunk", "primary", "secondary", "tertiary",
+                "unclassified", "residential", "living_street")
+APPROACH_MIN_LEN = 5.0   # a ribbon shorter than this gets no approach paint
+CROSSING_MATCH_R = 14.0  # a crossing record this close to a mouth belongs to it
+CROSSING_AXIS_DOT = 0.6  # ... and must run across the leg, not along it
 DECK_T = 0.7                # bridge deck slab underside 0.7 below the surface
 PARAPET_H = 1.05            # solid parapet height
 PARAPET_W = 0.35            # solid parapet width
@@ -68,6 +97,42 @@ _FRAMELESS = {"motorway", "trunk", "service", "footway", "path", "cycleway",
               "pedestrian", "steps", "track", "bridleway"}
 
 _PAVER_SURFACES = {"cobble", "cobblestone", "paving_stones", "sett"}
+
+
+# ============================================================================
+# Cross-section metrics (shared with roadnet.py / junctions.py / build.py)
+# ============================================================================
+
+def frame_widths(cls, surface=None, framed=True, bridge=False):
+    """(curbW, vergeW, footW) for a road class — the §2 preset table.
+
+    Frameless classes, bridges and framed=False carry no kerb furniture at all
+    (asphalt + skirts / parapets only), so they return zeros. Cobbled streets
+    swap the tree-lawn for a 1.5 m footpath (§2).
+    """
+    if bridge or not framed or cls in _FRAMELESS:
+        return (0.0, 0.0, 0.0)
+    curb_w, verge_w, foot_w = _PRESETS.get(cls, _PRESET_DEFAULT)
+    if (surface or "") in _PAVER_SURFACES:
+        return (curb_w, 0.0, 1.5)
+    return (curb_w, verge_w, foot_w)
+
+
+def frame_half(width, cls, surface=None, framed=True, bridge=False,
+               at_junction=True):
+    """Half-width of the FINISHED cross-section: carriageway + reveal + curb
+    (+ tree-lawn) + footpath. This is the footprint everything else must keep
+    clear of — junction trims (roadnet), verge planting and area clipping
+    (build). At a junction mouth the tree-lawn has already tapered to zero
+    (§2, LAWN_TAPER_M), so `at_junction` drops the verge term.
+    """
+    half = max(0.5, float(width or 7.0) / 2.0)
+    curb_w, verge_w, foot_w = frame_widths(cls, surface, framed, bridge)
+    if curb_w <= 0.0 and foot_w <= 0.0:
+        return half
+    if at_junction:
+        verge_w = 0.0
+    return half + REVEAL_W + curb_w + verge_w + foot_w
 
 
 # ============================================================================
@@ -277,28 +342,28 @@ def _frame_side(md, ctx, s, curb_w, verge_w, foot_w, caps, cycle_w=0.0):
 
     # 5 cm reveal: gutter strip at road level, part of the curb piece (§1)
     _top_strip(md, ctx, e0, z_edge, e1, list(elev), "curb")
-    caps.append((e0, z_edge, e1, list(elev)))
+    caps.append((e0, z_edge, e1, list(elev), False))
     # curb inner face: road surface up to +0.16, extended down to the -0.35
     # foundation so it never floats (§1 SIDEWALK_FOUNDATION, §3 inner face)
     _wall(md, ctx, e1, z_found, z_curb, "curb", -s)
     _top_strip(md, ctx, e1, z_curb, e2, z_curb, "curb")
-    caps.append((e1, z_curb, e2, z_curb))
+    caps.append((e1, z_curb, e2, z_curb, False))
     outer_d, outer_top = e2, z_curb
     if cycle_w > 1e-6:
         # absorbed cycle track: asphalt band flush with curb/footpath level
         _top_strip(md, ctx, e2, z_curb, e2c, z_curb, "asphalt")
-        caps.append((e2, z_curb, e2c, z_curb))
+        caps.append((e2, z_curb, e2c, z_curb, False))
         outer_d, outer_top = e2c, z_curb
     if verge_w > 1e-6:
         _wall(md, ctx, e2c, z_lawn, z_curb, "curb", s)      # step down 0.16->0.04
         _top_strip(md, ctx, e2c, z_lawn, e3, z_lawn, "grass")
-        caps.append((e2c, z_lawn, e3, z_lawn))
+        caps.append((e2c, z_lawn, e3, z_lawn, False))
         outer_d, outer_top = e3, z_lawn
     if foot_w > 1e-6:
         if verge_w > 1e-6:
             _wall(md, ctx, e3, z_lawn, z_curb, "sidewalk", -s)  # step back up
         _top_strip(md, ctx, e3, z_curb, e4, z_curb, "sidewalk")
-        caps.append((e3, z_curb, e4, z_curb))
+        caps.append((e3, z_curb, e4, z_curb, False))
         outer_d, outer_top = e4, z_curb
     # outer skirt: band top down to elev-0.35
     _wall(md, ctx, outer_d, z_found, outer_top, "concrete", s)
@@ -353,14 +418,18 @@ def sweep_road(seg, opts=None):
 
     z_found = [e - FOUNDATION for e in elev]
     cap_bot = [e - DECK_T for e in elev] if bridge else z_found
-    caps = []  # (d_lo, ztop_lo, d_hi, ztop_hi) bands, capped at both ends
+    # (d_lo, ztop_lo, d_hi, ztop_hi, cap_at_junction) bands capped at both ends.
+    # cap_at_junction=False bands are continued by the junction's own corner
+    # bands, so capping them there would wall the footpath off with a slab of
+    # concrete right inside the intersection.
+    caps = []
 
     # carriageway: 5 lateral samples per station (edges+quarters+centre, §6)
     lats = [-half, -half / 2.0, 0.0, half / 2.0, half]
     ztab = [[_surf_z(ctx, i, d / half) for i in range(n)] for d in lats]
     for j in range(4):
         _top_strip(md, ctx, lats[j], ztab[j], lats[j + 1], ztab[j + 1], road_mat)
-        caps.append((lats[j], ztab[j], lats[j + 1], ztab[j + 1]))
+        caps.append((lats[j], ztab[j], lats[j + 1], ztab[j + 1], True))
 
     if bridge:
         _bridge_extras(md, ctx, caps)
@@ -385,8 +454,12 @@ def sweep_road(seg, opts=None):
                             cycle_w=sp["width"] if sp else 0.0)
 
     if o["end_caps"]:
-        for d_lo, zt_lo, d_hi, zt_hi in caps:
+        at_junction = (seg.get("j_start") is not None,
+                       seg.get("j_end") is not None)
+        for d_lo, zt_lo, d_hi, zt_hi, always in caps:
             for end in (0, 1):
+                if not always and at_junction[end]:
+                    continue  # the junction's corner band carries this band on
                 _end_cap(md, ctx, d_lo, zt_lo, d_hi, zt_hi,
                          cap_bot, cap_bot, "concrete", end)
     return md
@@ -436,12 +509,159 @@ def _mark_dashes(md, ctx, d, w, mat):
         s += DASH_STEP
 
 
+def lane_count(seg):
+    """How many lanes this carriageway really has.
+
+    The OSM `lanes` tag is trusted only when the asphalt is wide enough to hold
+    that many LANE_MIN_W lanes — tagging errors otherwise paint six lines on a
+    5 m residential street. Falls back to width / LANE_W.
+    """
+    half = max(0.5, float(seg.get("width") or 7.0) / 2.0)
+    width = half * 2.0
+    tagged = int(seg.get("lanes") or 0)
+    if tagged <= 0:
+        tagged = int(round(width / LANE_W))
+    room = int(width // LANE_MIN_W)
+    return max(1, min(tagged, room, LANE_MAX))
+
+
+def lane_boundaries(seg):
+    """Interior lane-boundary laterals in metres from the centreline.
+
+    Excludes the carriageway edges and the centreline itself (the centre gets
+    its own class-dependent treatment). Oneway carriageways divide the whole
+    width; two-way ones divide each half, so the boundaries stay symmetric and
+    the centre line lands exactly on 0.
+    """
+    half = max(0.5, float(seg.get("width") or 7.0) / 2.0)
+    n = lane_count(seg)
+    if n < 2:
+        return []
+    if seg.get("oneway"):
+        lane_w = (half * 2.0) / n
+        return [k * lane_w - half for k in range(1, n)]
+    per_dir = max(1, n // 2)
+    if per_dir < 2:
+        return []
+    lane_w = half / per_dir
+    out = []
+    for k in range(1, per_dir):
+        out.extend((-k * lane_w, k * lane_w))
+    return sorted(out)
+
+
+def _crossing_for(seg, end, crossings):
+    """The OSM crossing record that belongs to this ribbon end, if any.
+
+    A `footway=crossing` way is a real surveyed crossing: it says a zebra exists
+    here and how it is painted. `pathpolicy` turned those ways into records
+    instead of ribbons; this matches one to a mouth by proximity and by its axis
+    running ACROSS the leg rather than along it.
+    """
+    if not crossings:
+        return None
+    pts = seg["pts"]
+    mouth = pts[0] if end == 0 else pts[-1]
+    dx, dy = ((pts[1][0] - pts[0][0], pts[1][1] - pts[0][1]) if end == 0
+              else (pts[-1][0] - pts[-2][0], pts[-1][1] - pts[-2][1]))
+    ln = math.hypot(dx, dy) or 1.0
+    tx, ty = dx / ln, dy / ln
+    best = None
+    for c in crossings:
+        cx, cy = c["center"]
+        d = math.hypot(cx - mouth[0], cy - mouth[1])
+        if d > CROSSING_MATCH_R:
+            continue
+        ax, ay = c["axis"]
+        if abs(ax * tx + ay * ty) > CROSSING_AXIS_DOT:
+            continue                      # runs along the leg: not this crossing
+        if best is None or d < best[0]:
+            best = (d, c)
+    return best[1] if best else None
+
+
+def approach_markings(seg, crossings=None):
+    """SegDesc -> MeshData: stop bar + zebra on each end that meets a junction.
+
+    Geometry (roads-v3 §2.5), from the mouth inward along the approach:
+        0.4 m clear, ZEBRA_DEPTH of zebra spanning the FULL carriageway,
+        STOP_BAR_GAP clear, then a STOP_BAR_T bar across the approach half.
+    The zebra's stripes run parallel to travel, which is what a zebra is, so
+    every piece is a `_mark_strip` and therefore lands exactly on the ribbon's
+    crowned, superelevated, graded surface — no floating paint over a surface it
+    does not know.
+
+    A surveyed `footway=crossing` (via `crossings`) marks the leg as a crossing
+    and carries its style; `crossing_style='plain'` paints the stop bar only,
+    `'signals'` too (a signalised crossing gets a stop line, not a zebra, in most
+    of Europe). Legs with no record fall back to the class rule.
+    """
+    md = geom.new_meshdata()
+    md["uvs"] = []
+    pts = seg.get("pts") or []
+    if seg.get("internal") or len(pts) < 2:
+        return md
+    if (seg.get("surface") or "") in _PAVER_SURFACES:
+        return md                          # §2: cobbles carry no paint
+    ctx = _seg_ctx(seg)
+    if ctx["length"] < APPROACH_MIN_LEN:
+        return md
+    cls = seg.get("cls") or "residential"
+    half = ctx["half"]
+    length = ctx["length"]
+
+    for end in (0, 1):
+        if seg.get("j_start" if end == 0 else "j_end") is None:
+            continue
+        rec = _crossing_for(seg, end, crossings)
+        style = (rec or {}).get("style")
+        want_zebra = (style == "zebra") if rec else (
+            cls in STOP_CLASSES and half * 2.0 >= 5.0)
+        want_stop = cls in STOP_CLASSES or bool(rec)
+        # station frame: s measured from THIS end, inward along the ribbon
+        def st(s):
+            return length - s if end else s
+
+        z0 = ZEBRA_SET_BACK
+        z1 = z0 + ZEBRA_DEPTH
+        bar1 = z1 + STOP_BAR_GAP
+        bar0 = bar1 + STOP_BAR_T
+        if bar0 > length - 0.5:            # not enough approach: paint less
+            if z1 > length - 0.5:
+                continue
+            want_stop = False
+        if want_zebra:
+            usable = half * 2.0 - 2.0 * ZEBRA_EDGE_CLEAR
+            n = max(2, int(round(usable / ZEBRA_PITCH)))
+            span = (n - 1) * ZEBRA_PITCH
+            for k in range(n):
+                d = -span / 2.0 + k * ZEBRA_PITCH
+                lo, hi = sorted((st(z0), st(z1)))
+                _mark_strip(md, ctx, d, ZEBRA_STRIPE_W, lo, hi, "marking_white")
+        if want_stop:
+            # right-hand traffic: the approaching half is the driver's side of
+            # the centre line, which is +lateral at end 0 and -lateral at end 1
+            side = 1.0 if end == 0 else -1.0
+            inner = STOP_CENTRE_CLEAR
+            outer = half - STOP_KERB_CLEAR
+            if outer - inner > 0.4:
+                d = side * (inner + outer) / 2.0
+                w = outer - inner
+                lo, hi = sorted((st(bar1), st(bar0)))
+                _mark_strip(md, ctx, d, w, lo, hi, "marking_white")
+    return md
+
+
 def markings(seg):
-    """SegDesc -> MeshData of painted strips (framed-roads.md §4). Class
-    rules: motorway/trunk edge lines; primary double-solid yellow (US-style
-    arterial); secondary solid white; tertiary/residential/unclassified
-    dashed white; oneway >= 2 lanes gets dashed lane separators instead of
-    a centre line. Cobble/paver streets get no markings (§2)."""
+    """SegDesc -> MeshData of painted strips (framed-roads.md §4 + lane graph).
+
+    Centre line by class: primary/trunk double-solid yellow, secondary solid
+    white, tertiary/residential/unclassified dashed white; oneway carriageways
+    have no centre line at all. Every interior lane boundary gets a dashed
+    separator (this is the v0.9 lane graph — before, a 4-lane arterial was
+    painted exactly like a 2-lane one). Edge lines on EDGE_LINE_CLASSES.
+    Cobble/paver streets get no markings (§2).
+    """
     md = geom.new_meshdata()
     md["uvs"] = []
     pts = seg.get("pts") or []
@@ -454,28 +674,25 @@ def markings(seg):
         return md
     cls = seg.get("cls") or "residential"
     half = ctx["half"]
-    width = half * 2.0
-    lanes = max(1, int(seg.get("lanes") or 1))
     oneway = bool(seg.get("oneway"))
 
-    if cls in ("motorway", "trunk"):
+    if cls in EDGE_LINE_CLASSES:
         for s in (1.0, -1.0):
             _mark_strip(md, ctx, s * (half - EDGE_LINE_INSET), EDGE_LINE_W,
                         0.0, ctx["length"], "marking_white")
-    if oneway and lanes >= 2:
-        # §4 lane separators at -half + k*width/lanes, k = 1..min(lanes,4)-1
-        for k in range(1, min(lanes, 4)):
-            _mark_dashes(md, ctx, k * width / lanes - half, DASH_W,
-                         "marking_white")
-    elif not oneway:
-        if cls == "primary":
+
+    for d in lane_boundaries(seg):
+        _mark_dashes(md, ctx, d, LANE_DASH_W, "marking_white")
+
+    if not oneway:
+        if cls in ("primary", "trunk"):
             for d in (DOUBLE_SOLID_OFF, -DOUBLE_SOLID_OFF):
                 _mark_strip(md, ctx, d, DOUBLE_SOLID_W, 0.0, ctx["length"],
                             "marking_yellow")
         elif cls == "secondary":
             _mark_strip(md, ctx, 0.0, DASH_W, 0.0, ctx["length"],
                         "marking_white")
-        elif cls in ("tertiary", "residential", "unclassified"):
+        elif cls in ("tertiary", "residential", "unclassified", "living_street"):
             _mark_dashes(md, ctx, 0.0, DASH_W, "marking_white")
     return md
 
@@ -621,14 +838,18 @@ if __name__ == "__main__":
     print(f"residential markings: {runs(mm)} dashes (expected {want_dashes})")
 
     # --- 3. class rules ----------------------------------------------------
+    # primary 10 m / 2 lanes: double-solid yellow centre + 2 white edge lines,
+    # and (2 lanes two-way = 1 per direction) no interior lane separators
     pseg = mk(pts, cls="primary", width=10.0)
     pm = markings(pseg)
     check(pm, "primary markings")
-    assert set(pm["mats"]) == {"marking_yellow"} and runs(pm) == 2
+    assert set(pm["mats"]) == {"marking_yellow", "marking_white"}
+    assert runs(pm) == 4, runs(pm)
+    assert lane_boundaries(pseg) == []
     sseg = mk(pts, cls="secondary", width=9.0)
     sm = markings(sseg)
     check(sm, "secondary markings")
-    assert set(sm["mats"]) == {"marking_white"} and runs(sm) == 1
+    assert set(sm["mats"]) == {"marking_white"} and runs(sm) == 3, runs(sm)
     mseg = mk(pts, cls="motorway", width=12.0, lanes=3, oneway=True)
     mmk = markings(mseg)
     check(mmk, "motorway markings")
@@ -703,6 +924,35 @@ if __name__ == "__main__":
     check(ff, "framed:false")
     assert set(ff["mats"]) <= {"asphalt", "concrete"}
 
+    # --- 8. lane graph (v0.9) ----------------------------------------------
+    # a 4-lane two-way arterial: centre + one dashed separator PER SIDE
+    a4 = mk(pts, cls="secondary", width=14.0, lanes=4)
+    assert lane_count(a4) == 4
+    assert lane_boundaries(a4) == [-3.5, 3.5], lane_boundaries(a4)
+    m4 = markings(a4)
+    check(m4, "4-lane markings")
+    # 2 edge lines + 1 solid centre + 2 dashed separators x 11 dashes
+    assert runs(m4) == 2 + 1 + 2 * 11, runs(m4)
+    # a 6-lane oneway divides the WHOLE width
+    o6 = mk(pts, cls="trunk", width=18.0, lanes=6, oneway=True)
+    assert lane_count(o6) == 6
+    assert lane_boundaries(o6) == [-6.0, -3.0, 0.0, 3.0, 6.0], lane_boundaries(o6)
+    assert not any(m == "marking_yellow" for m in markings(o6)["mats"]), \
+        "oneway carriageways get no centre line"
+    # bad OSM data: lanes=6 tagged on a 5 m residential street → clamped by room
+    bad = mk(pts, cls="residential", width=5.0, lanes=6)
+    assert lane_count(bad) == 1, lane_count(bad)
+    assert lane_boundaries(bad) == []
+    # untagged: derived from width
+    unt = mk(pts, cls="secondary", width=13.6, lanes=0)
+    assert lane_count(unt) == 4, lane_count(unt)
+    # every boundary stays strictly inside the carriageway
+    for s in (a4, o6, unt):
+        h = s["width"] / 2.0
+        assert all(-h < d < h for d in lane_boundaries(s)), s["width"]
+    print(f"lane graph OK (4-lane two-way {lane_boundaries(a4)}, "
+          f"6-lane oneway {len(lane_boundaries(o6))} separators)")
+
     print("ALL PROFILE TESTS PASSED")
 
     # ---- Phase 1: lawn taper / median side / cycle band -------------------------
@@ -751,3 +1001,79 @@ if __name__ == "__main__":
     assert beyond, "no cycle band emitted beyond the curb"
     print("cycle band OK (asphalt track inside the frame)")
     print("ALL PHASE-1 PROFILE TESTS PASSED")
+
+    # ---- roads-v3 §2.5: approach markings ----------------------------------
+    W = 7.0
+    apts = [(float(x), 0.0) for x in range(0, 41, 4)]
+
+    def bbox(md_, mat="marking_white"):
+        """Lateral and arc extents of the painted faces, from their UVs."""
+        us, vs = [], []
+        for uv, m in zip(md_["uvs"], md_["mats"]):
+            if m != mat:
+                continue
+            us += [c[0] for c in uv]
+            vs += [c[1] for c in uv]
+        return (min(us), max(us), min(vs), max(vs)) if us else None
+
+    seg = mk(apts, cls="residential", width=W)
+    seg["j_end"] = 3                       # a junction at the far end only
+    am = approach_markings(seg)
+    check(am, "approach")
+    assert am["faces"], "a residential leg into a junction gets paint"
+    ulo, uhi, vlo, vhi = bbox(am)
+    # the zebra spans the carriageway to within the kerb clearance
+    assert uhi - ulo >= W - 2 * ZEBRA_EDGE_CLEAR - ZEBRA_PITCH, (ulo, uhi)
+    assert uhi <= W / 2.0 and ulo >= -W / 2.0, "paint stays on the carriageway"
+    # ... and everything sits inside the last few metres before the mouth
+    L = geom.arc_lengths(apts)[-1]
+    assert vhi <= L - ZEBRA_SET_BACK + 1e-9 and vlo > L - 8.0, (vlo, vhi)
+    # the far (junction-free) end has none
+    assert vlo > 5.0, "no paint at the end without a junction"
+    zebra_runs = runs(am)
+    assert zebra_runs >= 6, zebra_runs      # >= 5 stripes + the stop bar
+
+    # both ends into junctions -> paint at both ends, mirrored
+    seg2 = mk(apts, cls="residential", width=W)
+    seg2["j_start"], seg2["j_end"] = 1, 2
+    am2 = approach_markings(seg2)
+    _u0, _u1, v0, v1 = bbox(am2)
+    assert v0 < ZEBRA_SET_BACK + ZEBRA_DEPTH + 1e-9 and v1 > L - 5.0
+
+    # the stop bar covers the approach HALF (not a quarter), on the driving side
+    bars = [uv for uv, m in zip(am["uvs"], am["mats"])
+            if m == "marking_white"
+            and max(c[1] for c in uv) - min(c[1] for c in uv) <= STOP_BAR_T + 1e-6]
+    assert len(bars) == 1, len(bars)
+    # end 1: the driver approaches along +travel, so their side is -lateral
+    assert all(c[0] < 0.0 for c in bars[0]), bars[0]
+    bu = [abs(c[0]) for c in bars[0]]
+    assert min(bu) >= STOP_CENTRE_CLEAR - 1e-9
+    assert abs(max(bu) - (W / 2.0 - STOP_KERB_CLEAR)) < 1e-9, max(bu)
+    assert max(bu) - min(bu) > W / 4.0, "half the road, not a quarter"
+
+    # a surveyed crossing record drives the style
+    xing = {"center": (40.0, 0.0), "axis": (0.0, 1.0), "style": "plain",
+            "span": 9.0, "width": 3.0}
+    plain = approach_markings(seg, crossings=[xing])
+    assert plain["faces"] and runs(plain) == 1, "plain crossing = stop bar only"
+    xing_z = dict(xing, style="zebra")
+    zebra = approach_markings(seg, crossings=[xing_z])
+    assert runs(zebra) == zebra_runs
+    along = {"center": (40.0, 0.0), "axis": (1.0, 0.0), "style": "zebra",
+             "span": 9.0, "width": 3.0}
+    assert runs(approach_markings(seg, crossings=[along])) == zebra_runs, \
+        "a record running ALONG the leg is not this leg's crossing"
+
+    # cobbles and short stubs stay unpainted; internal segs emit nothing
+    cob = mk(apts, cls="residential", width=W, surface="cobble")
+    cob["j_end"] = 1
+    assert not approach_markings(cob)["faces"]
+    short = mk([(0.0, 0.0), (3.0, 0.0)], cls="residential", width=W)
+    short["j_end"] = 1
+    assert not approach_markings(short)["faces"]
+    isg = mk(apts, cls="residential", width=W, internal=True)
+    isg["j_end"] = 1
+    assert not approach_markings(isg)["faces"]
+    print(f"approach markings OK (zebra spans {uhi - ulo:.1f} m of {W} m, "
+          f"stop bar {max(bu) - min(bu):.1f} m on the driving side)")

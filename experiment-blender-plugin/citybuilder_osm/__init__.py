@@ -71,6 +71,36 @@ class CityBuilderProps(bpy.types.PropertyGroup):
         description="One object per building (hand-editable, slower)")
     seed: bpy.props.IntProperty(name="Seed", default=0, min=0)
 
+    # ---- photoreal pass (v0.9, PLAN §7) ------------------------------------
+    lighting: bpy.props.EnumProperty(
+        name="Lighting", default="GOLDEN",
+        description="Sun/sky rig, atmosphere and view grade",
+        items=[("GOLDEN", "Golden hour", "Low warm sun — the showcase look"),
+               ("NOON", "Midday", "High sun, crisp shadows, light haze"),
+               ("OVERCAST", "Overcast", "Soft shadowless light, heavy haze"),
+               ("NIGHT", "Night", "Below-horizon sun; lit windows and lamps"),
+               ("NONE", "None (keep scene)", "Do not touch lights or world")])
+    atmosphere: bpy.props.BoolProperty(
+        name="Atmosphere (fog)", default=True,
+        description="Height-falloff haze volume — the depth cue that stops a "
+                    "city reading as a tabletop model (costs render time)")
+    edge_bevel: bpy.props.BoolProperty(
+        name="Edge bevel", default=True,
+        description="3 mm bevel on kerbs/walls so hard edges catch a highlight")
+    do_decals: bpy.props.BoolProperty(
+        name="Road decals", default=True,
+        description="Manholes, gullies, patch repairs, crack seams, tyre scuffs")
+    wetness: bpy.props.FloatProperty(
+        name="Wetness", default=0.0, min=0.0, max=1.0, subtype="FACTOR",
+        description="Wet road: puddles and specular sheen. Even a little "
+                    "transforms how asphalt reads")
+    road_wear: bpy.props.FloatProperty(
+        name="Road wear", default=1.0, min=0.0, max=1.0, subtype="FACTOR",
+        description="Erosion of lane paint and patchiness of the surface")
+    macro_variation: bpy.props.FloatProperty(
+        name="Macro variation", default=1.0, min=0.0, max=1.0, subtype="FACTOR",
+        description="Large-scale colour break-up that hides texture tiling")
+
 
 class CITYBUILDER_OT_build(bpy.types.Operator):
     """Fetch OpenStreetMap data and build the city (blocks for 10-60 s)"""
@@ -109,7 +139,14 @@ class CITYBUILDER_OT_build(bpy.types.Operator):
                  "do_trees": p.do_trees,
                  "do_landmarks": p.do_landmarks,
                  "do_vegetation": p.do_vegetation,
-                 "separate_buildings": p.separate_buildings},
+                 "separate_buildings": p.separate_buildings,
+                 "lighting": p.lighting,
+                 "atmosphere": p.atmosphere,
+                 "edge_bevel": p.edge_bevel,
+                 "do_decals": p.do_decals,
+                 "wetness": p.wetness,
+                 "road_wear": p.road_wear,
+                 "macro_variation": p.macro_variation},
                 progress=lambda pct, label: wm.progress_update(int(pct)))
         except Exception as e:
             traceback.print_exc()
@@ -164,6 +201,19 @@ class CITYBUILDER_PT_panel(bpy.types.Panel):
         row.prop(p, "do_landmarks")
         box.prop(p, "do_vegetation")
         box.prop(p, "separate_buildings")
+
+        look = layout.box()
+        look.label(text="Look", icon="SHADING_RENDERED")
+        look.prop(p, "lighting")
+        row = look.row()
+        row.prop(p, "atmosphere")
+        row.prop(p, "edge_bevel")
+        look.prop(p, "do_decals")
+        col = look.column(align=True)
+        col.prop(p, "wetness", slider=True)
+        col.prop(p, "road_wear", slider=True)
+        col.prop(p, "macro_variation", slider=True)
+
         layout.operator("citybuilder.build", icon="MOD_BUILD")
         layout.operator("citybuilder.clear", icon="TRASH")
         layout.separator()

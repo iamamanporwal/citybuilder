@@ -32,7 +32,7 @@ names the file(s) whose semantics we port 1:1.
 | 3 | Tiled fetch + 12 km² cap (large areas) | `overpassFetch.ts` | ❌ radius ≤ 1.5 km, single request | v0.8 |
 | 4 | Framed roads (curb/lawn/footpath, a2) | `framedRoads.ts`, `roads.ts` | ✅ ported + crown/superelevation | — |
 | 5 | Lane markings, crosswalks, stop lines | `roads.ts` | ✅ geometry strips | v0.6: wear pass |
-| 6 | Polygonal junctions ("Lego rule") | `roads.ts` §5 | ⚠️ convex hull + corner arcs | v0.6: osm2streets port |
+| 6 | Polygonal junctions ("Lego rule") | `roads.ts` §5 | ✅ v0.8 junction kit (wedge ring + offset corner bands) | — |
 | 7 | Parallel-way handling (dual carriageways, cycle tracks) | (app: coplanar overdraw) | ❌ overlapping surfaces | v0.6: merge pre-pass |
 | 8 | Corridor elevation solve + §15 junction clustering | `procgen/corridor/` | ✅ ported (two-pass Gauss-Seidel) | — |
 | 9 | Terrain field (fbm/riverbed/valley) + road conform | `procgen/terrain/` | ✅ ported + real DEM | — |
@@ -246,6 +246,153 @@ to the scene rect; flat crown facets Fresnel-mirror the sky → smooth + sharp-f
 30°; legacy path profiles must ride the terrain field; giant park relations 504 → split
 ways/relations fetch; Blender 5.x enum/manifest quirks.
 
+### 4.1 Junction kit (v0.8) — what replaced the hull pads
+
+The visible defect: at a 4-way crossing the four ribbons' **footpaths overlapped each
+other** and rendered as a cross of pavement lying across the asphalt, with circular
+corner arcs floating clear of the bands they were meant to continue.
+
+Three things were wrong and all three are fixed:
+
+1. **`roadnet.py` only trimmed for the carriageway.** Trim was `max(0.58·w·0.72,
+   0.55·w)` — clear for the asphalt, but a framed street carries curb + lawn +
+   footpath for another ~2.5 m per side, so the corners were already occupied when
+   `junctions.py` got there. Trim is now the **frame wedge**: for each cyclically
+   adjacent arm pair, intersect a's LEFT frame edge with b's RIGHT frame edge
+   (`_frame_wedge`, exact for 90°, `None` for a through pair) and pull each arm back to
+   its own intersection distance + 0.15 m. `profile.frame_half()` is the single source
+   of the cross-section footprint, so the trim tracks the class presets automatically.
+   Short blocks give the frame **surplus** back (never the Lego-rule base) so a tight
+   grid doesn't lose whole segments — a 14 m block still renders a ribbon.
+2. **Corner bands were arcs at one radius per junction.** They are now **parallel
+   offsets of the pad ring itself** (`_corner_band`), with the band widths lerped along
+   each span from arm a's preset to arm b's. Because the pad's mouth corners sit at
+   `width/2 + REVEAL_W`, the junction's curb face is exactly the ribbon's curb face and
+   the footpath meets it edge-for-edge. Wedge corners get a curb-radius fillet
+   (`0.42·min(width)`, 1.2–6 m); mouth corners stay sharp so the ribbon butts flush.
+   The pad ring for a 4-way is therefore a **plus** with rounded inner corners, not a
+   blob out at the mouths.
+3. **Pad was flat at the node height** and **markings sat on the ribbon.** The pad is
+   now a least-squares **plane through the arm mouth elevations** (`pad_plane`,
+   gradient clamped to 12 %), so on a graded street it still meets every ribbon end.
+   Crosswalks and stop bars moved **inside** the pad (negative station), sized to the
+   arm's throat depth measured on the raw wedges — one flat plane, no float, no fight.
+
+Also: `profile.sweep_road` no longer end-caps frame bands at a junction end (the
+junction continues them) — that removed a 0.5 m concrete slab from the mouth of every
+sidewalk in the city.
+
+### 4.2 Surface hygiene (v0.8) — what killed the flicker
+
+"Textures flickering" was z-fighting, and "grass on the road" was the same defect seen
+from above. Measured on a Prague 300 m build with a ray-cast audit (48 400 samples on a
+2 m grid, counting stacked surfaces closer than 3 cm):
+
+| | before | after |
+|---|---|---|
+| coplanar surface pairs | 3 689 (7.62 %) | 164 (0.34 %) |
+| greenery/terrain drawn over road surface | 213 | 1 |
+
+Causes, in order of how many samples each accounted for:
+
+- **The conformed terrain was exactly the road elevation** (2 544 samples). The crown is
+  0 at the kerbs, so ground and asphalt edge were literally the same plane.
+  `terrain.make_conform_sampler(..., sink=)` now drops the conformed height
+  `ROAD_SINK = 0.18 m` below the carriageway, faded out by the same shoulder weight. The
+  road's own skirt runs to −0.35, so the sink never shows. Junction pads got their own
+  corridor discs — the pad is wider than any of its arms' corridors, so the terrain grid
+  used to poke up between the mouths.
+- **Area polygons draped over roads** (OSM parks/greens run to the centreline).
+  `build.pavement_mask()` returns the finished-road footprint (frame + junction pads,
+  bridges excluded) and `_subdivided_area` **cuts it out** with crack-free red-green
+  refinement — an edge splits when it's too long for the terrain OR straddles the kerb
+  line, neighbours share midpoints through one cache, then triangles are dropped by
+  centroid. The cut follows the kerb to ~1.5 m; it is invisible because the terrain
+  underneath is grass-textured too.
+- **Verge tufts planted on the sidewalk** — base on the terrain, blades through the
+  slabs. `vegetation.plan_roadside(blocked=, inset_of=)` rejects against the same mask
+  and starts the band at the frame edge, so density survives.
+- **Plazas were an absolute 0.0 → 0.14 prism** (floated or buried on any relief). They
+  now sit on the highest ground they cover (capped 0.8 m above the mean), sampled from a
+  **no-sink** conformer so the slab stays above the streets it swallows — and a footway
+  whose whole centreline is inside a plaza is **absorbed** (`PLAZA_ABSORBS`): the square
+  is that path's surface, drawing both stacked a raised slab on a ribbon.
+- **Depth precision.** Blender's 0.1 m default near plane leaves ~15 cm of depth
+  resolution at 500 m in a 2 km scene, so even correct 5 cm offsets shimmer.
+  `build.setup_view_clipping()` sets every viewport and camera to near 0.4 / far
+  `max(2000, radius·6)` — ~4× the precision, free.
+- Per-kind area lifts were bumped and given a per-polygon nudge (`AREA_LIFT_STEP`) so two
+  overlapping polygons of the *same* kind aren't coplanar either.
+
+Reusable hooks this left behind, for the realism work in §9: `profile.frame_half()`
+(authoritative road footprint), `build.pavement_mask()` (is this point paved?),
+`build.plaza_index()`, `junctions.pad_plane()` / `pad_layout()` (pad ring + corner spans
++ raw wedges — decals, curb ramps and turn arrows all want these).
+
+### 4.3 Photoreal pass (v0.9) — Tier 0 + most of Tier 1
+
+Shipped from §7. New modules: **`decals.py`** (pure) and **`lighting.py`** (bpy).
+
+**Lane graph (closes the Phase 1 `[~]`).** `profile.lane_count()` /
+`lane_boundaries()`. Before this a 4-lane arterial was painted exactly like a
+2-lane street — one centre line and nothing else — which is why wide roads read
+as runways. Now: a dashed separator on every interior lane boundary, edge lines
+on motorway/trunk/primary/secondary, no centre line on oneways (they divide the
+whole width instead of each half). The OSM `lanes` tag is clamped by the room
+actually available (`width // 2.6`), because `lanes=6` on a 5 m residential
+street is common and used to be believed.
+
+**Surface realism.**
+- `matlib.set_look(wetness, macro, wear)` — three global dials, wired to UI
+  sliders. They change the node GRAPH, so cached materials carry a `cb_look`
+  stamp and rebuild when a dial moves (otherwise dragging Wetness and
+  rebuilding silently rendered a dry city).
+- **Macro variation**: an ≈80 m brightness field multiplied onto every ground
+  surface. One 2 K tile repeated across a city is the loudest CG tell at the
+  grazing angles a driver camera uses; this breaks the repeat at a scale no
+  texture contains.
+- **Wetness**: puddle mask (low-frequency noise, floods further as the dial
+  rises) → roughness 0.055 and a 0.55 albedo multiply, plus damp sheen
+  everywhere. The single biggest cheap win on asphalt.
+- **Paint**: EN-1436 in-service grey-white `#96948c`, not `#ffffff`, with a
+  noise erosion mask blending it back toward the asphalt underneath.
+- **Roughness floors on every ground material.** A grass roughness map dips
+  below 0.5, and a near-horizontal band seen from 1.6 m is all grazing angle:
+  the tree-lawn Fresnel-mirrored the sky and rendered as a **white stripe down
+  every street**. Same class of bug as the flat-crown navy stripes. matlib's
+  self-test now fails if any ground key ships without `rough_min`.
+
+**`decals.py`** — manholes, gutter gullies, trench reinstatements, tarred crack
+seams and braking rubber, hash-scattered per segment and clear of junction
+mouths. Each rides the carriageway through the same crown/superelevation
+formula `profile._surf_z` uses; the self-test cross-checks the two agree on a
+banked curve, which caught a mirrored positive-left/positive-right convention
+that looked perfect on every straight road.
+
+**`lighting.py`** — Nishita sky + a matched sun lamp (shadows agree with the
+backdrop), height-falloff atmosphere, AgX + contrast look + exposure, and the
+EEVEE knobs worth having. Four presets (golden / noon / overcast / night).
+Notes worth keeping:
+- Blender 5.2 renamed the physical sky enum (`NISHITA` →
+  `MULTIPLE_SCATTERING`) and `dust_density` → `aerosol_density`; every sky knob
+  is probed, never hard-coded.
+- `haze` is an **optical depth across one scene radius**, not a density. A
+  fixed density tuned on a 250 m fixture white-outs an 800 m city.
+- AgX look identifiers are prefixed (`AgX - Punchy`) and the RNA enum reports
+  nothing useful in background mode, so candidates are tried in order and the
+  self-test fails if the look ends up `None` (which renders flat).
+
+**Edge bevel** — a clamped 3 mm angle-limited Bevel modifier on roads,
+junctions, areas and buildings. Razor-sharp 90° arrises are the #1 close-range
+CG tell; it is non-destructive so an artist can dial or drop it.
+
+**`test_offline_scene.py`** — full build from synthetic OSM elements, no
+network. Overpass 502s regularly and used to block all visual verification; this
+also asserts the lane graph, decals, lighting rig and bevel, and renders four
+fixed cameras as a stable A/B target. The fixture splits its ways at every
+crossing, because roadnet detects junctions from shared way ENDPOINTS and a
+naive grid of full-length ways produces zero junctions.
+
 ## 5. In pipeline — partially built or known-broken (with the exact workaround needed)
 
 Ordered by showcase impact:
@@ -259,11 +406,10 @@ Ordered by showcase impact:
    overlap at slightly different z. Workaround shipped (paths follow terrain), real fix
    is the `roadmerge.py` pre-pass (§3.2 step 1) — detection is straightforward
    (bearing ±15°, gap < 1.2×Σhalf, >60 % length overlap); absorb-or-clamp then feeds the
-   existing sweep unchanged.
-3. **Junction pads are hulls** — fine at 90° crossings, blobby on skew/Y junctions.
-   The osm2streets trim-back (§3.2 steps 2–7) replaces `junctions.py` pad math only;
-   corner bands/crosswalks/stop lines keep their current code (they take arm mouths as
-   input either way).
+   existing sweep unchanged. *Still open for arms meeting at a junction: two parallel
+   arms 6 m apart have no corner for the frame wedge to trim against (roadnet test 5).*
+3. ~~**Junction pads are hulls**~~ — **FIXED in v0.8**, see §4.1.
+4. ~~**Roads flicker / grass draws on the carriageway**~~ — **FIXED in v0.8**, see §4.2.
 4. **Golden Gate scenario blocked by Overpass mirror load** (ways query itself 504s
    at peak). DEM + landmark code paths are individually verified; needs the tiled fetch
    (Phase 5) or an off-peak CI run. Not a code defect.
@@ -316,20 +462,36 @@ Depends on: nothing (parallel-safe with Phase 0, but ship after it).
 - [x] `profile.py`: `offset_polyline_var` port → tree-lawn tapers to 0 within 4 m of
       junction mouths; median side renders curb-only; absorbed cycle band at
       footpath level
-- [~] Markings consistent via merged widths (post-clamp lanes); full lane-graph
-      markings + per-lane wear deferred to the wear pass
+- [x] Markings consistent via merged widths (post-clamp lanes); **lane graph
+      landed in v0.9** (`profile.lane_count` / `lane_boundaries`): interior lane
+      separators on every multi-lane carriageway, edge lines on
+      EDGE_LINE_CLASSES, no centre line on oneways, and the OSM `lanes` tag
+      clamped by the room actually available. Per-lane *wear* is still deferred.
 - Exit: Cable Street renders as ONE cross-section (road + median + cycle track + walk);
   skewed junctions read clean; before/after renders in `renders/`.
 
-### Phase 2 — "Living streets" → v0.6b  *(~1 session)*
+### Phase 2 — "Living streets" → v0.6b *(shipped; foliage reworked in v0.9)*
 Depends on: Phase 0 (grass card textures), Phase 1 (verge geometry stable).
-- [ ] `vegetation.py`: verge tuft/shrub planner (zone table §3.3, budgets 26 k/6 k),
-      geometry-nodes or collection-instance scatter per road side (≤ 1 object/side)
-- [ ] Grass card material (procedurally generated alpha texture, no downloads)
-- [ ] Forest/park interior fill (hash scatter, 1/90 m², cap 3 k) + 3 tree species
+- [x] `vegetation.py`: verge tuft/shrub planner (zone table §3.3, budgets 26 k/6 k),
+      ONE merged object per kind per scene (not per side — cheaper still)
+- [x] Grass card material (procedurally generated alpha texture, no downloads)
+- [x] Forest/park interior fill (hash scatter, 1/90 m², cap 3 k) + 3 tree species
       templates (existing + columnar + broad) picked by hash
+- [x] **v0.9 foliage rework.** Everything above shipped as smooth ellipsoids of
+      flat `leaves` green, and at street level 6 000 of them read as green rocks
+      — the planner was right and the *look* was the problem. Crowns and shrubs
+      are now clusters of alpha **leaf cards** (`matlib.leaf_card`, a
+      procedurally painted 128² leaf-cluster texture in the same spirit as the
+      grass card) crossed on a golden-angle spiral over the placement
+      ellipsoid, with a small solid core so they stay opaque edge-on and at
+      distance. A verge shrub went from 32 tris to 3 quads + a 32-tri core, so
+      this is prettier *and* cheaper. `props_gen._canopy` is the shared helper;
+      `z_min` keeps low foliage out of the ground.
+- [x] **Verge placement fixed in v0.8** — tufts used to be planted on the
+      footpath with their base on the terrain 0.16 m below, so blades grew
+      through the slabs (§4.2).
 - Exit: residential street render shows populated verges; park/forest areas no longer
-  empty green polygons.
+  empty green polygons; foliage reads as foliage from 1.6 m.
 
 ### Phase 3 — "Buildings v3" → v0.7  *(~2 sessions)*
 Depends on: Phase 0 (photo facades).
@@ -373,11 +535,125 @@ Depends on: Phase 0 (photo facades).
       script
 - Exit: publishable listing; v1.0 showcase package.
 
-**Standing rules for every phase:** module self-tests stay green (12/12+); matrix runs
-before commit; new algorithms come with numbers in SPEC.md first, code second; every
-visual defect found in renders becomes a named fix in §5 before it's patched.
+### Phase 1b — "Junction kit + surface hygiene" → v0.8  *(shipped)*
+- [x] Frame-aware junction trims in `roadnet.py` (`_frame_wedge`, surplus give-back)
+- [x] `junctions.py` rewritten: pad-ring offset corner bands, per-corner curb fillets,
+      least-squares pad plane, markings moved inside the pad
+- [x] `profile.frame_half()` / `frame_widths()` as the one road-footprint authority;
+      frame bands no longer end-capped at junction mouths
+- [x] `terrain` road sink, junction corridor discs, `build.pavement_mask()`, red-green
+      area clipping, plaza absorption, viewport clip planes
+- [x] 14/14 pure-module self-tests green; matrix `quick` green; ray-cast audit
+      7.62 % → 0.34 % coplanar, 213 → 1 greenery-over-road (§4.2)
 
-## 7. Risks & mitigations
+### Phase 7 — "Photoreal pass" → v0.9  *(Tier 0 + most of Tier 1 shipped, §4.3)*
+- [x] Tier 0: `lighting.py` (Nishita sky + matched sun, atmosphere, AgX + look),
+      edge bevel, macro variation. Outstanding: sun-from-date/time, vignette.
+- [x] Tier 1.1 wetness · 1.2 decals (bar arrows/text) · 1.3 paint wear ·
+      1.5 lane graph (this also closes the Phase 1 `[~]`)
+- [x] Phase 2 foliage rework — alpha leaf cards replace the `leaves` ellipsoids
+- [x] `test_offline_scene.py` — network-free end-to-end + fixed A/B cameras
+- [ ] Tier 1.4 curb ramps · 1.6 parking/bus bays · road arrows + painted text
+- [ ] Tier 2 population (parked cars, roof clutter, facade depth, wires)
+- [ ] Tier 3 render presets, LOD budget, audit gate wired into the matrix
+
+**Photoreal does not fix the flicker.** `test_flicker.py` measures 555 ppm mean
+on the offline fixture against its own **< 100 ppm** gate. The v0.9 work removed
+the one new contributor it introduced (leaf cards interpenetrating their opacity
+core, 377 → 0 — see `props_gen.CORE_CLEAR`), but the remaining pairs
+(atmosphere↔surface, asphalt↔curb, curb↔grass, facade↔facade) are the stacked
+architecture Phase 8 replaces. Do not spend more effort on the symptom here.
+
+### Phase 8 — "Roads v3: junction kit + surface authority" → v0.10  *(planned; 4–5 sessions)*
+**Full plan: [specs/roads-v3-junctions-and-surfaces.md](specs/roads-v3-junctions-and-surfaces.md).**
+§4.1/§4.2 below fixed the *symptoms* of the two defects that still dominate the driver
+view; measurement on a Prague 400 m tile (2026-07-27) shows the causes are structural:
+
+- **Junctions:** `roadnet` detects junctions from way ENDPOINTS only, and OSM does not
+  split ways at intersections — **854 intersections in one 400 m tile live at way-interior
+  nodes** and get no pad and no trim. 77 % of the swept "roads" are pedestrian ways: 119
+  `footway=crossing` ways are drawn as ribbons *across* the carriageway (the "cross"), 299
+  `footway=sidewalk` ways as a second sidewalk *on* the framed one. Pad material is
+  hardcoded `asphalt_old` → a dark blob in every cobbled street. Corner bands (offsets of
+  a filleted ring) kink and pinch. Kerb returns are half a real radius.
+- **Flicker:** the surface architecture *stacks* meshes a few cm apart everywhere (paint
+  +5.5 cm, decals +2.2 cm, pad +1.5 cm, areas +5…11 cm, plazas +14 cm, terrain −18 cm).
+  The §4.2 audit reported 0.34 % because it skips intra-object pairs — with that skip
+  removed there are **149 intra-object coplanar samples, 797 greenery-over-road samples
+  and 22 % of ribbon length overlapping another ribbon**.
+
+Fix order: (A) instrumentation incl. a material-flip flicker detector, (B) topology —
+`waysplit.py`, pedestrian-way classification, junction clustering, (C) `junction_kit.py`
+— families (stub/link/tee/wye/cross/multi/roundabout), tangent kerb returns, welded
+crowned mouths, junction-owned markings, curb ramps, islands, (D) `surface.py` one-owner
+raster + land cover as a terrain mask + paint as coplanar inset faces, (E) renderer
+hygiene, (F) validation. Gates in that spec §5 supersede the "must not regress" rule
+below.
+
+**Standing rules for every phase:** module self-tests stay green (15/15+ — `decals.py`
+joined in v0.9); matrix runs before commit, and `test_offline_scene.py` when Overpass is
+down; new algorithms come with numbers in SPEC.md first, code second; every
+visual defect found in renders becomes a named fix in §5 before it's patched; the
+ray-cast surface audit (§4.2) must not regress.
+
+## 7. Photoreal / "AAA game map" track
+
+The north star says *showcase-good from the driver camera*. Geometry parity with the web
+app gets us a correct city; it does not get us a believable one. What separates a
+procedural city from a shipped game map, roughly in order of payoff per hour:
+
+**Tier 0 — the "it's a render, not a model" tells.** Cheap, enormous. **DONE in
+v0.9** (§4.3) except where noted.
+
+| # | Item | Where | Status |
+|---|---|---|---|
+| 0.1 | **Lighting rig operator** | `lighting.py` | ✅ Nishita sky + matched sun, 4 presets. Sun-from-date/time still TODO (presets set elevation/azimuth directly). |
+| 0.2 | **Aerial perspective** | `lighting.py` | ✅ height-falloff volume, haze as optical-depth-per-radius |
+| 0.3 | **Edge bevel everywhere** | `build.add_edge_bevel` | ✅ 3 mm clamped angle-limited modifier |
+| 0.4 | **View transform + grade** | `lighting.py` | ✅ AgX + contrast look + exposure. Vignette still TODO (needs a compositor pass). |
+| 0.5 | **Macro variation** | `matlib._macro_variation` | ✅ ≈80 m field on every ground material |
+
+**Tier 1 — road surface realism** (the core product is the road).
+
+| # | Item | Where | Status |
+|---|---|---|---|
+| 1.1 | **Wet/puddle layer** | `matlib._wetness` | ✅ v0.9, `wetness` slider (default 0 = dry) |
+| 1.2 | **Decal system** | `decals.py` | ✅ manholes, gullies, patches, seams, scuffs. **Still TODO: turn arrows and painted text** — these need the lane graph (now available) plus alpha glyph textures, and `junctions.pad_layout()` gives the per-arm throat to place them in. |
+| 1.3 | **Marking wear** | `matlib._marking` | ✅ EN-1436 colour + noise erosion. Per-wheel-path erosion (using `_asphalt_wear`'s bands) still TODO. |
+| 1.4 | **Curb ramps + tactile paving** | `junctions.py` | ❌ TODO. Each corner span knows where its crosswalk is; ramp the kerb to 0.02 over 1.2 m and drop a tactile pad. Very visible at driver height. |
+| 1.5 | **Lane graph** | `profile.lane_boundaries` | ✅ v0.9 — unlocks 1.2's arrows, bus/cycle tints, per-lane stop lines |
+| 1.6 | **Parking + bus bays** | `roadmerge.py` | ❌ TODO. OSM `parking:lane:*` / `highway=bus_stop` → widen the cross-section locally. Street parking is a huge "real place" signal even before cars exist. |
+
+**Tier 2 — scene population.** An empty city reads as unfinished no matter how good the
+materials are.
+
+| # | Item | Where |
+|---|---|---|
+| 2.1 | **Parked cars** along kerbs, hash-placed, 5–8 CC0 models, per-instance colour jitter | `props_gen.py` + Phase 6 asset bundle |
+| 2.2 | ✅ **v0.9** — alpha leaf-card crowns with subsurface replaced the icosphere blobs (§4.3); sourcing real scanned tree models is a later upgrade | `props_gen._canopy` |
+| 2.3 | **Roof clutter**: AC units, vents, aerials, water tanks, stair houses — hash-scattered on flat roofs | `roofs.py` |
+| 2.4 | **Facade depth**: window reveals (inset 0.12 m), sills, balconies, ground-floor storefront signage planes | `roofs.py` |
+| 2.5 | **Overhead**: traffic-signal mast arms over the pad, tram catenary, street-light arms | `props_gen.py`, `junctions.py` |
+| 2.6 | **Bollards, bins, benches, hydrants, cycle stands, planters** at proper clearances | `props_gen.py` |
+| 2.7 | **Grime**: AO-driven dirt gradient at every wall base and kerb, streaks under window sills | `matlib.py` |
+
+**Tier 3 — pipeline.**
+
+- **Two render presets**: EEVEE Next game-preview (fast, SSGI + shadows on) and Cycles
+  showcase (adaptive sampling, denoise, 35 mm f/2.8 DOF for hero shots).
+- **LOD + budget guard** so a 1.5 km scene with all of the above stays interactive:
+  decimate distant buildings, cull props beyond N m, keep one merged mesh per material
+  family (already the rule — hold the line).
+- **Extend the ray-cast audit** (§4.2) into the headless matrix as a hard gate: fail the
+  build if coplanar samples exceed ~0.5 % or greenery-over-road exceeds 5 samples. It
+  caught every defect in this pass and it is cheap.
+- **Pixel asserts** on renders (mean brightness per region: sky / road / facade) as
+  already planned in §3.9.
+
+Suggested order: **0.1–0.5 first** (one session, biggest visual delta), then **1.1 + 1.2**
+(the road is the product), then Tier 2 alongside the Phase 6 asset bundle.
+
+## 8. Risks & mitigations
 
 - **ambientCG single-maintainer service** → aggressive disk caching; assets also mirror-
   able into the repo (CC0 allows committing them) if the API ever dies.
@@ -388,7 +664,7 @@ visual defect found in renders becomes a named fix in §5 before it's patched.
   code keeps headers; game assets (GLB/JSON outputs) are NOT GPL (generated data).
 - **Blender API churn** — extension pinned ≥ 4.2; matrix runs on the installed 5.1.2.
 
-## 8. Attribution (ship in UI + game credits)
+## 9. Attribution (ship in UI + game credits)
 
 © OpenStreetMap contributors (ODbL) · Terrain: Mapzen/Tilezen via AWS Open Data,
 SRTM/3DEP courtesy USGS · Textures: ambientCG (CC0) · Props (v0.9): KayKit (CC0).

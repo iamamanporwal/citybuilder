@@ -209,12 +209,23 @@ def _along_with_dir(pts, cum, dist):
 # ---------------------------------------------------------------------------
 # Planner — verbatim port of planRoadsideVegetation
 # ---------------------------------------------------------------------------
-def plan_roadside(roads, ctx, sample_z, budget=(BUDGET_GRASS, BUDGET_SHRUB)):
+def plan_roadside(roads, ctx, sample_z, budget=(BUDGET_GRASS, BUDGET_SHRUB),
+                  blocked=None, inset_of=None):
     """roads: graph["roads"] (post-merge) → deterministic verge instances.
 
     Returns [{"x","y","z","scale","rot","tint","dry","kind"}] in a stable
     order so the global budget truncates identically every build. kind is
     "grass" | "shrub"; tint in [−1, 1]; z = sample_z(x, y).
+
+    blocked(x, y) -> bool rejects points under finished pavement. The
+    carriageway index alone is not enough: a framed road carries curb, verge
+    and footpath for another ~2.5 m per side, and tufts planted there sprouted
+    straight through the sidewalk (their base rides the terrain, the slabs sit
+    0.16 m above it).
+
+    inset_of(road) -> metres past half-width where the verge starts (default
+    VERGE_INSET). build.py passes the road's finished frame width so the band
+    lands on real ground instead of being thinned away by `blocked`.
     """
     budget_grass, budget_shrub = budget
     index = DrivableIndex(roads)
@@ -239,6 +250,7 @@ def plan_roadside(roads, ctx, sample_z, budget=(BUDGET_GRASS, BUDGET_SHRUB)):
         spacing, shrub_every, band = VERGE_RULES.get(zone_at(mid[0], mid[1]),
                                                      VERGE_RULES["none"])
         half = float(r["width"]) / 2.0
+        inset = VERGE_INSET if inset_of is None else float(inset_of(r))
         rid = r.get("id")
 
         for side in (-1, 1):
@@ -249,8 +261,12 @@ def plan_roadside(roads, ctx, sample_z, budget=(BUDGET_GRASS, BUDGET_SHRUB)):
                     break
                 (px, py), (dx, dy) = _along_with_dir(pts, cum, d)
                 ax, ay = -dy * side, dx * side       # across = side × left normal
-                off = half + VERGE_INSET + hash01s(f"{rid}:vo{side}{step}") * band
+                off = half + inset + hash01s(f"{rid}:vo{side}{step}") * band
                 gx, gy = px + ax * off, py + ay * off
+                if blocked is not None and blocked(gx, gy):
+                    d += spacing
+                    step += 1
+                    continue
                 cov = cover_at(gx, gy)
                 if cov in ("grass", "bare") and not index.inside(gx, gy, GRASS_MARGIN):
                     dry = cov == "bare"
@@ -270,7 +286,9 @@ def plan_roadside(roads, ctx, sample_z, budget=(BUDGET_GRASS, BUDGET_SHRUB)):
                             soff = off + 0.8 + hash01s(f"{rid}:sh{side}{step}") * 1.2
                             sx, sy = px + ax * soff, py + ay * soff
                             if (cover_at(sx, sy) == "grass"
-                                    and not index.inside(sx, sy, SHRUB_MARGIN)):
+                                    and not index.inside(sx, sy, SHRUB_MARGIN)
+                                    and not (blocked is not None
+                                             and blocked(sx, sy))):
                                 out.append({
                                     "x": sx, "y": sy, "z": sample_z(sx, sy),
                                     "scale": 0.55 + hash01s(f"{rid}:ss{side}{step}") * 0.6,
@@ -289,12 +307,14 @@ def plan_roadside(roads, ctx, sample_z, budget=(BUDGET_GRASS, BUDGET_SHRUB)):
 # ---------------------------------------------------------------------------
 # Forest / park interior fill
 # ---------------------------------------------------------------------------
-def plan_area_trees(areas, ctx, sample_z, roads=None, cap=AREA_TREE_CAP):
+def plan_area_trees(areas, ctx, sample_z, roads=None, cap=AREA_TREE_CAP,
+                    blocked=None):
     """Hash scatter of tree instances inside forest/park rings.
 
     World-aligned grid (one candidate per cell, jittered by hash) so results
     are stable under refetch and overlapping polygons dedupe by cell. Rejects
-    points on carriageways, buildings and water. Returns
+    points on carriageways, buildings, water and — via `blocked` — anything
+    under finished pavement (curbs/footpaths, junction pads). Returns
     [{"x","y","z","species","scale","rot","area_kind"}], capped.
     """
     index = DrivableIndex(roads or ())
@@ -326,6 +346,8 @@ def plan_area_trees(areas, ctx, sample_z, roads=None, cap=AREA_TREE_CAP):
                 if cover_at(x, y) in ("built", "water"):
                     continue
                 if index.inside(x, y, 1.0):
+                    continue
+                if blocked is not None and blocked(x, y):
                     continue
                 out.append({
                     "x": x, "y": y, "z": sample_z(x, y),
@@ -407,20 +429,55 @@ def _blob(md, cx, cy, cz, rx, ry, rz, mat, tint, tints):
     return md
 
 
-def shrub_meshdata(instances):
-    """Verge shrubs → one merged blob mesh (32 tris each, mat leaves).
+# crossed alpha leaf cards per shrub — see shrub_meshdata
+SHRUB_CARDS = 4
+_UV_QUAD = ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0))
 
-    App transform: radius = scale, vertical radius ·0.82, centre 0.7·scale
-    above ground. attrs: tint = (tint+1)/2 per face.
+
+def shrub_meshdata(instances):
+    """Verge shrubs → one merged mesh of crossed alpha leaf cards.
+
+    These used to be subdivided octahedra of flat `leaves` green: 32 tris each,
+    6 000 of them, and every one read as a green rock at street level. Cards
+    give a ragged silhouette and light through the foliage.
+
+    Deliberately NO solid core here, unlike the instanced tree/shrub templates
+    in props_gen: these cards are centred on the shrub, so any central core
+    would be cut by every one of them, and dithered alpha then flips those
+    pixels between core and card whenever the camera moves. Four crossed cards
+    are dense enough at verge scale, and this is ~9x cheaper than the blob it
+    replaced (4 quads vs 32 tris, ×6 000 instances).
+
+    App transform kept: radius = scale, centre 0.7·scale above ground.
+    attrs: tint = (tint+1)/2 and dry per face.
     """
     md = geom.new_meshdata()
     md["uvs"] = []
-    tints = []
+    tints, drys = [], []
     for e in instances:
-        r = e["scale"]
-        _blob(md, e["x"], e["y"], e["z"] + r * 0.7, r, r, r * 0.82,
-              "leaves", (e["tint"] + 1.0) / 2.0, tints)
+        r = float(e["scale"])
+        cx, cy = e["x"], e["y"]
+        cz = e["z"] + r * 0.7
+        tint = (e["tint"] + 1.0) / 2.0
+        dry = 1.0 if e.get("dry") else 0.0
+        for k in range(SHRUB_CARDS):
+            yaw = e["rot"] + math.pi * k / SHRUB_CARDS
+            ax, ay = math.cos(yaw), math.sin(yaw)
+            hx, hy = ax * r * 1.15, ay * r * 1.15
+            h = r * 1.55
+            base = len(md["verts"])
+            md["verts"].extend((
+                (cx - hx, cy - hy, cz - h / 2.0),
+                (cx + hx, cy + hy, cz - h / 2.0),
+                (cx + hx, cy + hy, cz + h / 2.0),
+                (cx - hx, cy - hy, cz + h / 2.0)))
+            md["faces"].append([base, base + 1, base + 2, base + 3])
+            md["mats"].append("leaf_card")
+            md["uvs"].append(list(_UV_QUAD))
+            tints.append(tint)
+            drys.append(dry)
     md["attrs"]["tint"] = tints
+    md["attrs"]["dry"] = drys
     return md
 
 
@@ -500,6 +557,35 @@ if __name__ == "__main__":
     assert len([i for i in tiny if i["kind"] == "shrub"]) <= 2
     print("  gates + budget truncation OK")
 
+    # -- 4b. pavement mask + frame-aware inset --------------------------------
+    # a residential frame is half + .05 + .40 + 1.8 = 5.75 m: everything the
+    # default 1.4 m inset plants inside that lands on the sidewalk
+    FRAME = 5.75
+    paved = lambda x, y: abs(y) < FRAME          # r200 runs along y = 0
+    masked = plan_roadside([r200], all_grass, flat_z, blocked=paved)
+    assert masked, "blocked mask killed the whole verge"
+    for i in masked:
+        assert abs(i["y"]) >= FRAME - 1e-9, i
+    assert len(masked) < len(inst), "mask must reject the on-pavement tufts"
+    # pushing the inset out to the frame keeps the density AND stays clear
+    pushed = plan_roadside([r200], all_grass, flat_z, blocked=paved,
+                           inset_of=lambda r: FRAME - float(r["width"]) / 2.0)
+    n_pushed = len([i for i in pushed if i["kind"] == "grass"])
+    assert n_pushed >= 0.95 * len(grass), (n_pushed, len(grass))
+    for i in pushed:
+        assert abs(i["y"]) >= FRAME - 1e-9, i
+    assert plan_roadside([r200], all_grass, flat_z, blocked=paved,
+                         inset_of=lambda r: FRAME - float(r["width"]) / 2.0) \
+        == pushed, "still deterministic"
+    # forest fill honours the mask too
+    fmask = plan_area_trees([{"kind": "forest",
+                              "ring": [(0, 0), (95, 0), (95, 95), (0, 95)]}],
+                            all_grass, flat_z,
+                            blocked=lambda x, y: 40.0 <= y <= 55.0)
+    assert fmask and all(not (40.0 <= t["y"] <= 55.0) for t in fmask)
+    print(f"  pavement mask: {len(masked)} tufts survive, {n_pushed} when the "
+          f"verge starts at the frame edge; forest fill masked")
+
     # -- 5. context samplers --------------------------------------------------
     g = {"buildings": [{"ring": [(0, 0), (10, 0), (10, 10), (0, 10)]}],
          "areas": [{"kind": "water", "ring": [(20, 0), (40, 0), (40, 20), (20, 20)]},
@@ -554,10 +640,21 @@ if __name__ == "__main__":
     got_h = max(v[2] for v in gmd["verts"][:8]) - e0["z"]
     assert abs(got_h - exp_h) < 1e-9
     smd = shrub_meshdata(shrubs[:10])
-    assert len(smd["faces"]) == 320 and len(smd["attrs"]["tint"]) == 320
+    assert len(smd["faces"]) == 10 * SHRUB_CARDS, len(smd["faces"])
+    assert len(smd["attrs"]["tint"]) == len(smd["faces"])
+    assert len(smd["attrs"]["dry"]) == len(smd["faces"])
+    assert len(smd["uvs"]) == len(smd["faces"])
+    assert set(smd["mats"]) == {"leaf_card"}, set(smd["mats"])
+    # no solid core: a centred core is cut by every centred card, and dithered
+    # alpha then flips those pixels as the camera moves (measured worst pair)
+    assert "leaves" not in smd["mats"]
     s0 = shrubs[0]
-    assert abs(max(v[2] for v in smd["verts"][:18])
-               - (s0["z"] + s0["scale"] * 0.7 + s0["scale"] * 0.82)) < 1e-9
+    card_top = s0["z"] + s0["scale"] * 0.7 + s0["scale"] * 1.55 / 2.0
+    assert abs(max(v[2] for v in smd["verts"][:4 * SHRUB_CARDS])
+               - card_top) < 1e-9
+    # two-sided quads: 4 verts each, no duplicated back face
+    assert all(len(f) == 4 for f in smd["faces"])
+    assert len(smd["verts"]) == 4 * len(smd["faces"])
     merged = geom.merge_meshdata(geom.new_meshdata(), gmd)
     merged = geom.merge_meshdata(merged, smd)
     assert len(merged["attrs"]["tint"]) == len(merged["faces"])

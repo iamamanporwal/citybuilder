@@ -266,6 +266,47 @@ def _maxspeed_kmh(tags):
         return None
 
 
+# ---- pedestrian-way sub-kinds (roads-v3 §2.6) -------------------------------
+# OSM maps pedestrian infrastructure as separate ways: a zebra is a way ACROSS
+# the carriageway, a pavement is a way ALONGSIDE it. Swept as ribbons they are
+# the "cross of pavement over the road" and the doubled sidewalk. The subtags
+# below are the only way to tell them apart, so they must survive parse.
+PATH_KINDS = ("crossing", "sidewalk", "traffic_island", "link", "access_aisle")
+CROSSING_MARKED = {"zebra", "lines", "ladder", "dashes", "surface",
+                   "ladder:paired", "ladder:skewed", "pictograms", "yes"}
+
+
+def path_kind(tags, cls):
+    """Sub-kind of a pedestrian/cycle way: 'crossing' | 'sidewalk' | ... | None."""
+    if cls not in NON_DRIVABLE and cls not in ("path", "steps"):
+        return None
+    for key in ("footway", "cycleway", "path"):
+        v = tags.get(key)
+        if v in PATH_KINDS:
+            return v
+    if tags.get("crossing") or tags.get("crossing:markings"):
+        return "crossing"
+    return None
+
+
+def crossing_style(tags):
+    """How a crossing is painted: 'zebra' | 'plain' | 'signals' | None.
+
+    `crossing:markings` is the modern tag; `crossing=marked/zebra/uncontrolled`
+    is the legacy one. Signal-controlled crossings get a stop line instead of a
+    zebra in most of Europe, so they are distinguished.
+    """
+    m = (tags.get("crossing:markings") or "").lower()
+    c = (tags.get("crossing") or "").lower()
+    if c in ("traffic_signals", "signals"):
+        return "signals"
+    if m in CROSSING_MARKED or c in ("zebra", "marked", "uncontrolled"):
+        return "zebra"
+    if m in ("no", "none") or c in ("unmarked", "informal"):
+        return "plain"
+    return "zebra" if (m or c) else None
+
+
 def _road_rec(tags, oid, pts, node_ids, cls):
     width = CLASS_WIDTH[cls]
     lanes_tag = _float_tag(tags.get("lanes"))
@@ -292,6 +333,12 @@ def _road_rec(tags, oid, pts, node_ids, cls):
         "wikidata": tags.get("wikidata"),
         "maxspeed": _maxspeed_kmh(tags),
         "elev": None,
+        # roads-v3 §2.6: pedestrian-way sub-kind + junction/lane semantics
+        "path_kind": path_kind(tags, cls),
+        "crossing_style": crossing_style(tags),
+        "junction_tag": tags.get("junction"),
+        "sidewalk_tag": tags.get("sidewalk"),
+        "turn_lanes": tags.get("turn:lanes"),
     }
 
 
@@ -482,6 +529,13 @@ if __name__ == "__main__":
         {"type": "node", "id": 9, "lat": 0.2, "lon": 0.2,
          "tags": {"man_made": "chimney", "height": "45"}},
         {"type": "way", "id": 12, "tags": {"man_made": "water_tower"}, "geometry": g(sq)},
+        # roads-v3 §2.6 fixtures: a zebra crossing way and a pavement way
+        {"type": "way", "id": 13,
+         "tags": {"highway": "footway", "footway": "crossing",
+                  "crossing:markings": "zebra"},
+         "geometry": g([(0.004, -0.0002), (0.004, 0.0002)]), "nodes": [20, 21]},
+        {"type": "way", "id": 14, "tags": {"highway": "footway", "footway": "sidewalk"},
+         "geometry": g([(0.0, 0.0001), (0.01, 0.0001)]), "nodes": [22, 23]},
         {"type": "relation", "id": 6, "tags": {"building": "yes"}, "members": [
             {"type": "way", "role": "outer",
              "geometry": g([(0, 0), (0.002, 0), (0.002, 0.002), (0, 0.002), (0, 0)])},
@@ -511,6 +565,27 @@ if __name__ == "__main__":
                             "holes": []}]
     skinds = sorted(s["kind"] for s in gr["structures"])
     assert skinds == ["chimney", "water_tower"], skinds
+
+    # ---- roads-v3 §2.6: pedestrian sub-kinds survive parse -------------------
+    by_id = {r["id"]: r for r in gr["roads"]}
+    assert by_id[2]["path_kind"] is None and by_id[2]["turn_lanes"] is None
+    assert by_id[13]["path_kind"] == "crossing"
+    assert by_id[13]["crossing_style"] == "zebra"
+    assert by_id[14]["path_kind"] == "sidewalk"
+    assert by_id[14]["crossing_style"] is None
+    assert path_kind({"highway": "footway"}, "footway") is None
+    assert path_kind({"crossing": "unmarked"}, "footway") == "crossing"
+    assert path_kind({"footway": "crossing"}, "residential") is None, \
+        "sub-kinds are pedestrian-only"
+    assert crossing_style({"crossing": "traffic_signals"}) == "signals"
+    assert crossing_style({"crossing:markings": "no"}) == "plain"
+    assert crossing_style({}) is None
+    for r in gr["roads"]:          # every road carries the whole key set
+        for k in ("path_kind", "crossing_style", "junction_tag", "sidewalk_tag",
+                  "turn_lanes", "node_ids"):
+            assert k in r, k
+    print("roads-v3 tag pass-through OK "
+          f"(crossing={by_id[13]['crossing_style']}, sidewalk kept as path_kind)")
     chim = next(s for s in gr["structures"] if s["kind"] == "chimney")
     assert chim["height"] == 45.0
     q = build_query_ways(50.0, 14.0, 50.01, 14.01)

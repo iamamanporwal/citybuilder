@@ -42,7 +42,7 @@ def _cell_for(quality):
     return CELL_BY_QUALITY["med"]
 
 
-def make_conform_sampler(field, corridors):
+def make_conform_sampler(field, corridors, sink=0.0):
     """Return sample(x, y) -> z: field.sample blended flat under road corridors.
 
     corridors: [{"pts": [(x, y)], "elev": [z per pt], "half": width/2,
@@ -51,6 +51,13 @@ def make_conform_sampler(field, corridors):
     (half + pave + SHOULDER); at a query point, w = 1 inside half+pave, cubic
     smoothstep falloff over the 14 m shoulder, the LARGEST w wins and carries
     its segment elevation (lerped by closest-point t).
+
+    `sink` drops the conformed height that many metres BELOW the carriageway,
+    scaled by the same weight so it fades out with the shoulder. Conforming to
+    exactly the road elevation left the ground coplanar with the asphalt (the
+    crown is 0 at the kerbs), and coplanar surfaces z-fight — that is the
+    texture flicker along every road edge. The road's own skirt runs to −0.35,
+    so a sink under that is invisible.
     """
     grid = geom.SpatialGrid(cell=CONFORM_CELL)
     for c in corridors or ():
@@ -83,12 +90,12 @@ def make_conform_sampler(field, corridors):
                 best_e = geom.lerp(e0, e1, t)
                 if best_w >= 1.0:
                     break  # nothing can beat a flat-apron hit
-        return best_e * best_w + hb * (1.0 - best_w)
+        return (best_e - sink) * best_w + hb * (1.0 - best_w)
 
     return sample
 
 
-def build_terrain(field, radius, corridors, quality):
+def build_terrain(field, radius, corridors, quality, sink=0.0):
     """Ground grid MeshData: quad faces, conformed z, rock attr, planar UVs.
 
     Grid cell by quality {high: 4, med: 6, low: 10} m; extent ±radius*1.25
@@ -96,9 +103,10 @@ def build_terrain(field, radius, corridors, quality):
     sampler; attrs["rock"] per face = clamp((max z − min z of corners) /
     (cell * 0.7), 0, 1); UVs planar at metres/8; every face mat "terrain".
     Faces over water are NOT skipped — the riverbed shows through (§C note).
+    `sink` is passed straight to make_conform_sampler (see there).
     """
     cell = _cell_for(quality)
-    sample = make_conform_sampler(field, corridors)
+    sample = make_conform_sampler(field, corridors, sink=sink)
 
     half_extent = float(radius) * EXTENT_FACTOR
     n = max(1, int(math.ceil((2.0 * half_extent) / cell)))  # cells per side
@@ -227,6 +235,22 @@ if __name__ == "__main__":
             break
     else:
         raise AssertionError("spot-check face not found")
+
+    # ----------------------------------------------------- road sink (anti z-fight)
+    SINK = 0.18
+    s_sunk = make_conform_sampler(field, [corridor], sink=SINK)
+    s_flush = make_conform_sampler(field, [corridor])
+    assert abs(s_sunk(0.0, 0.0) - (2.0 - SINK)) <= 1e-9      # full apron
+    assert abs(s_sunk(FLAT, 0.0) - (2.0 - SINK)) <= 1e-9     # apron edge
+    assert s_sunk(REACH + 5.0, 0.0) == s_flush(REACH + 5.0, 0.0)  # untouched
+    for d in (10.0, 14.0, 18.0, 22.0):                        # shoulder: fades
+        w = geom.smoothstep((REACH - d) / SHOULDER)
+        assert abs((s_flush(d, 0.0) - s_sunk(d, 0.0)) - SINK * w) <= 1e-9
+    assert s_sunk(0.0, 0.0) < 2.0 - 0.35 + 0.18 + 1e-9  # under the road's skirt
+    md_s = build_terrain(field, 60.0, [corridor], "med", sink=SINK)
+    on = [v for v in md_s["verts"] if abs(v[0]) <= FLAT]
+    assert on and all(abs(v[2] - (2.0 - SINK)) <= 1e-6 for v in on)
+    print(f"  road sink {SINK} m: apron dropped, shoulder blend intact")
 
     # ------------------------------------------- largest-w wins across corridors
     other = {"pts": [(-1000.0, 40.0), (1000.0, 40.0)],  # E-W corridor at y=40

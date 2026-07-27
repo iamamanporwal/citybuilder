@@ -146,6 +146,117 @@ def _frame(nt, label, *nodes):
     return f
 
 
+# ---- global look knobs (v0.9 photoreal pass) ----------------------------------
+# build.py calls set_look() before any material is built. These are the dials
+# that separate "correct geometry with a texture on it" from a game surface.
+_LOOK = {
+    "wetness": 0.0,     # 0 dry .. 1 soaked; roughness down, albedo down, puddles
+    "macro": 1.0,       # 0..1 amount of large-scale albedo/roughness variation
+    "wear": 1.0,        # 0..1 scales paint erosion and asphalt patchiness
+}
+_WEAR = {"paint": 0.45}   # max fraction of paint eroded at wear = 1
+
+
+def set_look(**kw):
+    """Set the global surface look (wetness / macro / wear), clamped to 0..1."""
+    for k, v in kw.items():
+        if k in _LOOK and v is not None:
+            _LOOK[k] = max(0.0, min(1.0, float(v)))
+    _WEAR["paint"] = 0.45 * _LOOK["wear"]
+    return dict(_LOOK)
+
+
+def look_key():
+    """Stamp identifying the look a material was built with.
+
+    These dials change the NODE GRAPH, not just a value, so a cached material
+    built under the old look is wrong rather than merely stale — dragging the
+    wetness slider and rebuilding would otherwise render a dry city.
+    """
+    return "|".join(f"{k}{_LOOK[k]:.3f}" for k in sorted(_LOOK))
+
+
+def _macro_variation(nt, color_socket, tc, amount=0.18, scale=0.012,
+                     loc=(-320, 300)):
+    """Multiply a very-low-frequency (≈80 m) brightness field onto a colour.
+
+    One 2 K tile repeated across a whole city is the loudest "this is CG" tell
+    at the grazing angles a driver camera actually uses. This breaks the repeat
+    at a scale no texture contains, so it reads as weathering rather than
+    tiling. Returns the varied colour socket (or the input when disabled).
+    """
+    amt = amount * _LOOK["macro"]
+    if amt <= 1e-4:
+        return color_socket
+    x, y = loc
+    n = _noise(nt, tc.outputs["Object"], scale, 3.0, (x - 460, y))
+    mr = nt.nodes.new("ShaderNodeMapRange")
+    mr.location = (x - 240, y)
+    mr.label = "macro variation"
+    _set(mr, "From Min", 0.0)
+    _set(mr, "From Max", 1.0)
+    _set(mr, "To Min", 1.0 - amt)
+    _set(mr, "To Max", 1.0 + amt)
+    nt.links.new(n.outputs["Fac"], _in(mr, "Value"))
+    gray = nt.nodes.new("ShaderNodeCombineColor")
+    gray.location = (x - 60, y - 120)
+    for ch in ("Red", "Green", "Blue"):
+        nt.links.new(_outp(mr, "Result"), gray.inputs[ch])
+    m = _mix(nt, "RGBA", "MULTIPLY", (x + 140, y))
+    m.label = "x macro"
+    _in(m, "Factor_Float").default_value = 1.0
+    nt.links.new(color_socket, _in(m, "A_Color"))
+    nt.links.new(gray.outputs["Color"], _in(m, "B_Color"))
+    return _outp(m, "Result_Color")
+
+
+def _wetness(nt, bsdf, tc, color_socket=None, loc=(-320, -560)):
+    """Wet-road layer: puddles in a low-frequency mask, damp sheen everywhere.
+
+    A dry road is uniformly rough and reads matte and dead. Even slight wetness
+    gives specular breakup and reflections, which is most of why film-plate and
+    game roads look like roads. Overrides Roughness (and darkens Base Color)
+    only when the wetness dial is up, so dry builds are untouched.
+    """
+    w = _LOOK["wetness"]
+    if w <= 1e-4:
+        return color_socket
+    x, y = loc
+    n = _noise(nt, tc.outputs["Object"], 0.035, 4.0, (x - 460, y))
+    pud = nt.nodes.new("ShaderNodeMapRange")
+    pud.location = (x - 240, y)
+    pud.label = "puddle mask"
+    # higher wetness => the mask floods a larger share of the surface
+    _set(pud, "From Min", 0.72 - 0.45 * w)
+    _set(pud, "From Max", 0.86 - 0.30 * w)
+    _set(pud, "To Min", 0.25 * w)   # damp sheen even outside the puddles
+    _set(pud, "To Max", 1.0)
+    pud.clamp = True
+    nt.links.new(n.outputs["Fac"], _in(pud, "Value"))
+
+    rough = _mix(nt, "FLOAT", loc=(x, y))
+    rough.label = "rough: dry / wet"
+    nt.links.new(_outp(pud, "Result"), _in(rough, "Factor_Float"))
+    if bsdf.inputs["Roughness"].is_linked:
+        nt.links.new(bsdf.inputs["Roughness"].links[0].from_socket,
+                     _in(rough, "A_Float"))
+    else:
+        _in(rough, "A_Float").default_value = bsdf.inputs["Roughness"].default_value
+    _in(rough, "B_Float").default_value = 0.055
+    nt.links.new(_outp(rough, "Result_Float"), bsdf.inputs["Roughness"])
+    _set(bsdf, "IOR", 1.42)
+
+    if color_socket is not None:
+        dark = _mix(nt, "RGBA", "MULTIPLY", (x, y + 220))
+        dark.label = "wet darkening"
+        nt.links.new(_outp(pud, "Result"), _in(dark, "Factor_Float"))
+        nt.links.new(color_socket, _in(dark, "A_Color"))
+        _in(dark, "B_Color").default_value = (0.55, 0.55, 0.58, 1.0)
+        color_socket = _outp(dark, "Result_Color")
+        nt.links.new(color_socket, bsdf.inputs["Base Color"])
+    return color_socket
+
+
 def _rough_noise(nt, bsdf, coords, rough, amp, scale, loc=(-700, -260)):
     """Noise → Map Range → Roughness = rough ± amp (worn-surface breakup)."""
     n = _noise(nt, coords, scale, 2.0, loc)
@@ -169,11 +280,13 @@ def _plain(hexcol, rough=0.8, metal=0.0):
 
 
 def _mottled(hexcol, rough, var=0.06, scale=0.08, detail=6.0, rough_var=0.0,
-             lo=None, hi=None):
+             lo=None, hi=None, macro=0.0, wet=False):
     """Object-space noise → ColorRamp lightness (or lo→hi hue) variation.
 
     Object coords are metres for the merged city objects (origin, scale 1), so
     `scale` reads as cycles/metre — asphalt's 0.08 ≈ 12 m wear patches.
+    macro/wet add the v0.9 look layers to the procedural (offline) path so a
+    no-network build gets the same treatment as the photo one.
     """
     def build(mat):
         nt, bsdf = _reset(mat, hexcol, rough)
@@ -184,19 +297,48 @@ def _mottled(hexcol, rough, var=0.06, scale=0.08, detail=6.0, rough_var=0.0,
                  (1.0, _hex_rgba(hi) if hi else _hex_rgba(hexcol, 1.0 + var))]
         ramp = _ramp(nt, stops, (-480, 40))
         nt.links.new(n.outputs["Fac"], ramp.inputs["Fac"])
-        nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+        col = _macro_variation(nt, ramp.outputs["Color"], tc, amount=macro)
+        nt.links.new(col, bsdf.inputs["Base Color"])
         if rough_var:
             _rough_noise(nt, bsdf, tc.outputs["Object"], rough, rough_var, scale * 6.0)
+        if wet:
+            _wetness(nt, bsdf, tc, col)
     return build
 
 
 def _marking(hexcol, rough=0.75):
-    """Road paint: flat colour + slight noise roughness (worn sheen)."""
+    """Road paint (EN-1436 worn, never pure white).
+
+    Two things sell painted lines: they are dirty grey-white, not #fff, and
+    they are eaten away where tyres run. A high-frequency noise mask blends the
+    paint back toward the asphalt underneath it, so lines look scrubbed rather
+    than freshly stencilled. `wear` is the global road-wear amount.
+    """
     def build(mat):
         nt, bsdf = _reset(mat, hexcol, rough)
         tc = nt.nodes.new("ShaderNodeTexCoord")
-        tc.location = (-980, -260)
+        tc.location = (-1240, 0)
+        # erosion mask: fine noise, thresholded soft — patchy, not speckled
+        n = _noise(nt, tc.outputs["Object"], 2.2, 5.0, (-1020, 120))
+        mr = nt.nodes.new("ShaderNodeMapRange")
+        mr.location = (-820, 120)
+        mr.label = "paint erosion"
+        _set(mr, "From Min", 0.38)
+        _set(mr, "From Max", 0.72)
+        _set(mr, "To Min", 0.0)
+        _set(mr, "To Max", _WEAR["paint"])
+        mr.clamp = True
+        nt.links.new(n.outputs["Fac"], _in(mr, "Value"))
+        worn = _mix(nt, "RGBA", "MIX", (-560, 60))
+        worn.label = "paint / asphalt showing through"
+        nt.links.new(_outp(mr, "Result"), _in(worn, "Factor_Float"))
+        _in(worn, "A_Color").default_value = _hex_rgba(hexcol)
+        _in(worn, "B_Color").default_value = _hex_rgba("#4a4a48")
+        col = _macro_variation(nt, _outp(worn, "Result_Color"), tc, amount=0.10,
+                               loc=(-320, 60))
+        nt.links.new(col, bsdf.inputs["Base Color"])
         _rough_noise(nt, bsdf, tc.outputs["Object"], rough, 0.05, 0.6)
+        _wetness(nt, bsdf, tc, col)
     return build
 
 
@@ -355,20 +497,37 @@ def _asphalt_wear(nt, bsdf, color_socket, loc=(-700, 500)):
 
 
 # per-key photo recipe: viewport hex + options for _photo_chain / wear
+# `wet` marks the surfaces rain actually pools on (carriageway, footway, plaza);
+# `macro` is the large-scale variation amount that hides the texture repeat.
 _PHOTO_SPECS = {
     "asphalt":       dict(hex="#2a2b2e", coords="UV", wear=True, value_mul=0.7,
-                          rough_min=0.8, normal_strength=0.5),
+                          rough_min=0.8, normal_strength=0.5, wet=True,
+                          macro=0.22),
     "asphalt_old":   dict(hex="#242527", coords="UV", value_mul=0.75,
-                          rough_min=0.82, normal_strength=0.5),
-    "sidewalk":      dict(hex="#9b968c", coords="UV"),
-    "paver":         dict(hex="#8a857c", coords="UV"),
-    "curb":          dict(hex="#a8a49c", coords="UV", value_mul=0.85),
-    "concrete":      dict(hex="#8f8d88", coords="UV", value_mul=0.85),
-    "stone":         dict(hex="#b8a883", coords="UV", tint="#c8b795"),
-    "roof_tile":     dict(hex="#9a5843", coords="Object", tint="#c07a58"),
-    "grass":         dict(hex="#46602c", coords="Object"),
-    "forest_floor":  dict(hex="#35471f", coords="Object", value_mul=0.75),
-    "gravel":        dict(hex="#8a8478", coords="Object"),
+                          rough_min=0.82, normal_strength=0.5, wet=True,
+                          macro=0.24),
+    "sidewalk":      dict(hex="#9b968c", coords="UV", wet=True, macro=0.16,
+                          rough_min=0.72),
+    "paver":         dict(hex="#8a857c", coords="UV", wet=True, macro=0.18,
+                          rough_min=0.72),
+    "curb":          dict(hex="#a8a49c", coords="UV", value_mul=0.85, wet=True,
+                          macro=0.14, rough_min=0.75),
+    "concrete":      dict(hex="#8f8d88", coords="UV", value_mul=0.85, macro=0.14,
+                          rough_min=0.80),
+    "stone":         dict(hex="#b8a883", coords="UV", tint="#c8b795", macro=0.14,
+                          rough_min=0.80),
+    "roof_tile":     dict(hex="#9a5843", coords="Object", tint="#c07a58",
+                          macro=0.16, rough_min=0.65),
+    # A grass ROUGHNESS map dips well below 0.5 in places, and a near-horizontal
+    # band viewed from 1.6 m is all grazing angle: the tree-lawn Fresnel-
+    # mirrored the sky and rendered as a white stripe down every street. Same
+    # class of bug as the flat-crown "navy stripes" already banked in PLAN §4.
+    "grass":         dict(hex="#46602c", coords="Object", macro=0.22,
+                          rough_min=0.88),
+    "forest_floor":  dict(hex="#35471f", coords="Object", value_mul=0.75,
+                          macro=0.22, rough_min=0.90),
+    "gravel":        dict(hex="#8a8478", coords="Object", macro=0.18,
+                          rough_min=0.88),
 }
 
 
@@ -384,6 +543,9 @@ def _photo_builder(key, spec):
         col = ch["color"]
         if spec.get("wear"):
             col = _asphalt_wear(nt, bsdf, col)
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        tc.location = (-1900, -900)
+        col = _macro_variation(nt, col, tc, amount=spec.get("macro", 0.18))
         nt.links.new(col, bsdf.inputs["Base Color"])
         if ch.get("rough"):
             rsock = ch["rough"]
@@ -394,6 +556,8 @@ def _photo_builder(key, spec):
             nt.links.new(rsock, bsdf.inputs["Roughness"])
         if ch.get("normal"):
             nt.links.new(ch["normal"], bsdf.inputs["Normal"])
+        if spec.get("wet"):
+            _wetness(nt, bsdf, tc, col)
     return build
 
 
@@ -617,6 +781,44 @@ def _build_water(mat):
     nt.links.new(bump.outputs["Normal"], bsdf.inputs["Normal"])
 
 
+def _build_manhole(mat):
+    """Cast-iron cover: dark semi-metal with a concentric ring pattern.
+
+    UVs are metres from the decal centre, so the rings are metre-true at any
+    cover diameter. Rough enough not to mirror the sky, glossy enough to catch
+    a highlight when the road is wet — which is exactly when you notice them.
+    """
+    nt, bsdf = _reset(mat, "#2e2f30", 0.55, metal=0.65)
+    ln = nt.links.new
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    tc.location = (-1200, 0)
+    sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+    sep.location = (-1020, 0)
+    ln(tc.outputs["UV"], sep.inputs["Vector"])
+    # radius from the decal centre (UV is centred on the cover)
+    sx = _math(nt, "MULTIPLY", sep.outputs["X"], sep.outputs["X"], (-840, 80))
+    sy = _math(nt, "MULTIPLY", sep.outputs["Y"], sep.outputs["Y"], (-840, -60))
+    ss = _math(nt, "ADD", sx.outputs[0], sy.outputs[0], (-660, 20))
+    r = _math(nt, "SQRT", ss.outputs[0], None, (-500, 20))
+    rings = _math(nt, "MULTIPLY", r.outputs[0], 26.0, (-340, 20))
+    fr = _math(nt, "FRACT", rings.outputs[0], None, (-180, 20))
+    band = _math(nt, "LESS_THAN", fr.outputs[0], 0.45, (-20, 20))
+    band.label = "concentric ribs"
+    colmix = _mix(nt, "RGBA", "MIX", (160, 60))
+    ln(band.outputs[0], _in(colmix, "Factor_Float"))
+    _in(colmix, "A_Color").default_value = _hex_rgba("#33342f")
+    _in(colmix, "B_Color").default_value = _hex_rgba("#232421")
+    col = _macro_variation(nt, _outp(colmix, "Result_Color"), tc, amount=0.10,
+                           loc=(340, 300))
+    ln(col, bsdf.inputs["Base Color"])
+    rmix = _mix(nt, "FLOAT", loc=(160, -180))
+    ln(band.outputs[0], _in(rmix, "Factor_Float"))
+    _in(rmix, "A_Float").default_value = 0.62
+    _in(rmix, "B_Float").default_value = 0.44
+    ln(_outp(rmix, "Result_Float"), bsdf.inputs["Roughness"])
+    _wetness(nt, bsdf, tc, col)
+
+
 def _build_lamp_head(mat):
     """Warm emissive lamp lens."""
     nt, bsdf = _reset(mat, "#fff2d0", 0.4)
@@ -783,6 +985,140 @@ def _grass_card_image(size=128):
     return img
 
 
+_LEAF_CARD_IMG = "CB leaf_card"
+
+
+def _leaf_card_image(size=128):
+    """Alpha texture of a leaf CLUSTER — the canopy equivalent of the grass card.
+
+    Tree crowns and verge shrubs were smooth ellipsoids of flat green, which is
+    the single most obvious "procedural" tell in a street-level shot: real
+    foliage has a ragged silhouette and light coming through it. A handful of
+    these cards crossed on a jittered sphere reads as a canopy for a fraction
+    of the polygons the blob cost.
+
+    Deterministic LCG (no random, no time), generated in-process so offline
+    builds are identical.
+    """
+    img = bpy.data.images.get(_LEAF_CARD_IMG)
+    if img is not None and img.size[0] == size:
+        return img
+    S = size
+    px = [0.0] * (S * S * 4)
+    state = [20260727]
+
+    def rnd():
+        state[0] = (state[0] * 1664525 + 1013904223) & 0xFFFFFFFF
+        return state[0] / 4294967296.0
+
+    def leaf(cx, cy, a, b, ang, col):
+        ca, sa = math.cos(ang), math.sin(ang)
+        r = int(max(a, b)) + 2
+        for iy in range(max(0, int(cy - r)), min(S, int(cy + r) + 1)):
+            for ix in range(max(0, int(cx - r)), min(S, int(cx + r) + 1)):
+                dx, dy = ix + 0.5 - cx, iy + 0.5 - cy
+                u = (dx * ca + dy * sa) / a
+                v = (-dx * sa + dy * ca) / b
+                d = u * u + v * v
+                if d <= 1.0:
+                    o = (iy * S + ix) * 4
+                    # darken toward the leaf edge so the cluster has depth
+                    k = 0.72 + 0.28 * (1.0 - d)
+                    px[o] = col[0] * k
+                    px[o + 1] = col[1] * k
+                    px[o + 2] = col[2] * k
+                    px[o + 3] = 1.0
+
+    for i in range(34):
+        # cluster the leaves toward the centre; sqrt keeps the disc even
+        rad = S * 0.40 * math.sqrt(rnd())
+        th = rnd() * math.tau
+        cx = S * 0.5 + rad * math.cos(th)
+        cy = S * 0.5 + rad * math.sin(th)
+        a = S * (0.055 + rnd() * 0.055)
+        b = a * (0.42 + rnd() * 0.30)
+        g = 92 + int(rnd() * 68)
+        col = ((g - 46) / 255.0, (g + 18) / 255.0, (g * 0.42) / 255.0)
+        leaf(cx, cy, a, b, rnd() * math.pi, col)
+
+    img = bpy.data.images.new(_LEAF_CARD_IMG, S, S, alpha=True)
+    img.colorspace_settings.name = "sRGB"
+    try:
+        img.pixels.foreach_set(px)
+    except AttributeError:
+        img.pixels = px
+    try:
+        img.pack()
+    except Exception:
+        pass
+    return img
+
+
+def _build_leaf_card(mat):
+    """Alpha-clipped foliage card. Per-face attrs: tint (hue/value jitter),
+    dry (0|1 → autumn). Double-sided, with a little subsurface so backlit
+    leaves glow instead of going black."""
+    nt, bsdf = _reset(mat, "#4d7a2e", 0.62)
+    ln = nt.links.new
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.image = _leaf_card_image()
+    tex.extension = "CLIP"
+    tex.location = (-1200, 60)
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    tc.location = (-1400, 60)
+    ln(tc.outputs["UV"], tex.inputs["Vector"])
+
+    at = nt.nodes.new("ShaderNodeAttribute")
+    at.attribute_name = "tint"
+    at.attribute_type = "GEOMETRY"
+    at.location = (-1200, -280)
+    ad = nt.nodes.new("ShaderNodeAttribute")
+    ad.attribute_name = "dry"
+    ad.attribute_type = "GEOMETRY"
+    ad.location = (-1200, -470)
+    season = _mix(nt, "RGBA", "MIX", (-940, -320))
+    season.label = "summer / autumn"
+    ln(ad.outputs["Fac"], _in(season, "Factor_Float"))
+    _in(season, "A_Color").default_value = _hex_rgba("#8fbf63")
+    _in(season, "B_Color").default_value = _hex_rgba("#c9a247")
+    jit = nt.nodes.new("ShaderNodeMapRange")
+    jit.location = (-940, -120)
+    _set(jit, "From Min", 0.0)
+    _set(jit, "From Max", 1.0)
+    _set(jit, "To Min", 0.80)
+    _set(jit, "To Max", 1.20)
+    ln(at.outputs["Fac"], _in(jit, "Value"))
+    gray = nt.nodes.new("ShaderNodeCombineColor")
+    gray.location = (-820, -450)
+    for ch in ("Red", "Green", "Blue"):
+        ln(_outp(jit, "Result"), gray.inputs[ch])
+    vmul = _mix(nt, "RGBA", "MULTIPLY", (-700, -240))
+    vmul.label = "tint value jitter"
+    _in(vmul, "Factor_Float").default_value = 1.0
+    ln(_outp(season, "Result_Color"), _in(vmul, "A_Color"))
+    ln(gray.outputs["Color"], _in(vmul, "B_Color"))
+    tintmul = _mix(nt, "RGBA", "MULTIPLY", (-460, 40))
+    tintmul.label = "card x instance colour"
+    _in(tintmul, "Factor_Float").default_value = 1.0
+    ln(tex.outputs["Color"], _in(tintmul, "A_Color"))
+    ln(_outp(vmul, "Result_Color"), _in(tintmul, "B_Color"))
+    ln(_outp(tintmul, "Result_Color"), bsdf.inputs["Base Color"])
+
+    cut = _math(nt, "GREATER_THAN", tex.outputs["Alpha"], 0.5, (-460, -200))
+    cut.label = "alpha clip 0.5"
+    ln(cut.outputs[0], bsdf.inputs["Alpha"])
+    # backlit foliage: a touch of subsurface stops shaded leaves reading black
+    _set(bsdf, ("Subsurface Weight", "Subsurface"), 0.14)
+    _set(bsdf, "Subsurface Radius", (0.08, 0.14, 0.05))
+    for attr, val in (("blend_method", "CLIP"), ("alpha_threshold", 0.5),
+                      ("surface_render_method", "DITHERED"),
+                      ("use_backface_culling", False)):
+        try:
+            setattr(mat, attr, val)
+        except (AttributeError, TypeError):
+            pass
+
+
 def _build_grass_card(mat):
     """Alpha-clipped grass blade card; per-face attrs: tint (0..1 hue/value
     jitter), dry (0|1 → yellowed). Double-sided by default."""
@@ -849,10 +1185,12 @@ def _build_grass_card(mat):
 # SPEC.md fixed vocabulary + lamp_head/sign_red/sign_white/landmark_steel.
 
 MATERIALS = {
-    "asphalt":        ("Asphalt",         _mottled("#232427", 0.90, var=0.06, scale=0.08, detail=6, rough_var=0.05)),
-    "asphalt_old":    ("Asphalt (worn)",  _mottled("#2c2c2e", 0.92, var=0.11, scale=0.08, detail=6, rough_var=0.05)),
-    "marking_white":  ("Marking white",   _marking("#f2f1ea", 0.75)),
-    "marking_yellow": ("Marking yellow",  _marking("#e6c23e", 0.75)),
+    "asphalt":        ("Asphalt",         _mottled("#232427", 0.90, var=0.06, scale=0.08, detail=6, rough_var=0.05, macro=0.22, wet=True)),
+    "asphalt_old":    ("Asphalt (worn)",  _mottled("#2c2c2e", 0.92, var=0.11, scale=0.08, detail=6, rough_var=0.05, macro=0.24, wet=True)),
+    # EN-1436 in-service road paint, NOT #ffffff — fresh white is the single
+    # most obvious tell on a procedural road (PLAN §7 item 1.3)
+    "marking_white":  ("Marking white",   _marking("#96948c", 0.75)),
+    "marking_yellow": ("Marking yellow",  _marking("#c4a63c", 0.75)),
     "curb":           ("Curb",            _plain("#a8a49c", 0.85)),
     "sidewalk":       ("Sidewalk slabs",  _bricks("#9b968c", "#7e7a72", row=1.2, width=1.2, rough=0.90, offset=0.0)),
     "paver":          ("Pavers",          _bricks("#8a857c", "#6e6a62", row=0.45, width=0.9, rough=0.90, offset=0.5)),
@@ -880,11 +1218,17 @@ MATERIALS = {
     "concrete":       ("Concrete",        _plain("#8f8d88", 0.90)),
     "stone":          ("Stone",           _plain("#b8a883", 0.92)),
     # beyond the SPEC vocabulary (props + landmarks + vegetation):
+    # road decals (decals.py) — the small-scale mess a real carriageway has
+    "road_patch":     ("Asphalt patch",   _mottled("#37383c", 0.94, var=0.09, scale=0.35, detail=5, rough_var=0.05, macro=0.10, wet=True)),
+    "tar_seam":       ("Tar seam",        _mottled("#141416", 0.62, var=0.10, scale=1.2, detail=4, rough_var=0.08, wet=True)),
+    "manhole":        ("Manhole cover",   _build_manhole),
+    "tyre_scuff":     ("Tyre scuff",      _mottled("#191a1c", 0.80, var=0.10, scale=0.8, detail=4, wet=True)),
     "lamp_head":      ("Lamp head",       _build_lamp_head),
     "sign_red":       ("Sign red",        _plain("#b71c1c", 0.50)),
     "sign_white":     ("Sign white",      _plain("#f5f5f2", 0.50)),
     "landmark_steel": ("Landmark steel",  _plain("#9a9ea3", 0.55, metal=0.45)),
     "grass_card":     ("Grass card",      _build_grass_card),
+    "leaf_card":      ("Leaf card",       _build_leaf_card),
 }
 
 
@@ -939,15 +1283,18 @@ def get(key, color=None):
     builder, textured = _resolve_builder(key)
     name = (f"CB {key}" + (" T" if textured else "")
             + (f" {_norm_hex(color)}" if color else ""))
+    stamp = look_key()
     mat = bpy.data.materials.get(name)
     if (mat is not None and mat.node_tree is not None
-            and any(n.type == "BSDF_PRINCIPLED" for n in mat.node_tree.nodes)):
+            and any(n.type == "BSDF_PRINCIPLED" for n in mat.node_tree.nodes)
+            and mat.get("cb_look") == stamp):
         return mat
     if mat is None:
         mat = bpy.data.materials.new(name)
     builder(mat)
     if color:
         _tint(mat, _norm_hex(color))
+    mat["cb_look"] = stamp   # rebuild when the look dials move (see look_key)
     return mat
 
 
@@ -965,7 +1312,9 @@ if __name__ == "__main__":
         "roof_dome",
     }
     EXTRA_KEYS = {"lamp_head", "sign_red", "sign_white", "landmark_steel",
-                  "grass_card"}
+                  "grass_card", "leaf_card",
+                  # v0.9 road decals
+                  "road_patch", "tar_seam", "manhole", "tyre_scuff"}
     assert set(MATERIALS) == SPEC_KEYS | EXTRA_KEYS, sorted(set(MATERIALS) ^ (SPEC_KEYS | EXTRA_KEYS))
 
     def principled(m):
@@ -1042,6 +1391,21 @@ if __name__ == "__main__":
     _n_on = sum(1 for a in _alpha if a > 0.5)
     assert 0.05 * len(_alpha) < _n_on < 0.9 * len(_alpha), _n_on
 
+    # leaf card: generated+packed alpha cluster, clip wired, both attrs used
+    lc = get("leaf_card")
+    lcb = principled(lc)
+    assert lcb.inputs["Alpha"].is_linked, "leaf card alpha clip missing"
+    lt = [n for n in lc.node_tree.nodes if n.type == "TEX_IMAGE"]
+    assert lt and lt[0].image.name == _LEAF_CARD_IMG
+    assert lt[0].image.size[0] == 128
+    assert {n.attribute_name for n in lc.node_tree.nodes
+            if n.type == "ATTRIBUTE"} == {"tint", "dry"}
+    _lpx = list(lt[0].image.pixels)[3::4]
+    _lon = sum(1 for a in _lpx if a > 0.5)
+    # a cluster, not a solid square and not empty
+    assert 0.10 * len(_lpx) < _lon < 0.80 * len(_lpx), _lon
+    assert lc.use_backface_culling is False, "foliage cards must be two-sided"
+
     # brick materials carry metre-true rows
     for key, row in (("sidewalk", 1.2), ("paver", 0.45), ("roof_tile", 0.35)):
         m = get(key)
@@ -1077,6 +1441,72 @@ if __name__ == "__main__":
     twb = principled(tw)
     assert twb.inputs["Base Color"].is_linked
     assert any(n.type == "MIX" and n.label == "tint override" for n in tw.node_tree.nodes)
+
+    # ---- v0.9 look layers ------------------------------------------------------
+    # macro variation must reach every ground surface (kills texture tiling)
+    set_look(macro=1.0, wetness=0.0, wear=1.0)
+    for key in ("asphalt", "asphalt_old", "marking_white", "manhole"):
+        m = get(key)
+        labels = {n.label for n in m.node_tree.nodes}
+        assert "macro variation" in labels, f"{key} has no macro variation"
+    # dry is the default and must leave roughness alone
+    dry = get("asphalt")
+    assert not any(n.label == "puddle mask" for n in dry.node_tree.nodes)
+
+    # moving a dial must invalidate the cache in place — no manual purge
+    set_look(wetness=0.8)
+    wetm = get("asphalt")
+    assert wetm is dry, "expected the SAME datablock, rebuilt"
+    assert wetm.get("cb_look") == look_key()
+    pud = [n for n in wetm.node_tree.nodes if n.label == "puddle mask"]
+    assert pud, "wetness dial did not add a puddle mask"
+    wb = principled(wetm)
+    assert wb.inputs["Roughness"].is_linked
+    rmix = wb.inputs["Roughness"].links[0].from_node
+    assert rmix.label == "rough: dry / wet", rmix.label
+    assert abs(_in(rmix, "B_Float").default_value - 0.055) < 1e-6
+    assert abs(wb.inputs["IOR"].default_value - 1.42) < 1e-6
+    assert any(n.label == "wet darkening" for n in wetm.node_tree.nodes)
+    # markings get the same treatment (wet paint is glossier than wet asphalt)
+    assert any(n.label == "puddle mask" for n in get("marking_white").node_tree.nodes)
+
+    # dry again → the puddle mask must GO (not linger from the wet build)
+    set_look(wetness=0.0)
+    assert not any(n.label == "puddle mask"
+                   for n in get("asphalt").node_tree.nodes)
+
+    # wear dial scales paint erosion; 0 disables it entirely
+    set_look(wear=0.0)
+    er = next(n for n in get("marking_white").node_tree.nodes
+              if n.label == "paint erosion")
+    assert abs(_in(er, "To Max").default_value) < 1e-9, "wear=0 must not erode"
+    set_look(wear=1.0)
+    er = next(n for n in get("marking_white").node_tree.nodes
+              if n.label == "paint erosion")
+    assert abs(_in(er, "To Max").default_value - 0.45) < 1e-6  # float32 socket
+
+    # macro=0 turns the whole layer off (a clean-look preset stays clean)
+    set_look(macro=0.0)
+    assert not any(n.label == "macro variation"
+                   for n in get("asphalt").node_tree.nodes)
+    set_look(macro=1.0, wetness=0.0, wear=1.0)
+    assert any(n.label == "macro variation"
+               for n in get("asphalt").node_tree.nodes)
+
+    # paint is in-service grey-white, never #ffffff
+    lum = max(_hex_rgba("#96948c")[:3])
+    assert lum < 0.35, "EN-1436 paint must not be blown out"
+
+    # Every near-horizontal GROUND material needs a roughness floor. Without
+    # one, a photo roughness map's low values Fresnel-mirror the sky at the
+    # grazing angles a 1.6 m driver camera sees, and the surface renders as a
+    # bright white stripe (this shipped on the tree-lawn once — don't again).
+    GROUND = ("asphalt", "asphalt_old", "sidewalk", "paver", "curb", "concrete",
+              "stone", "grass", "forest_floor", "gravel")
+    for key in GROUND:
+        spec = _PHOTO_SPECS[key]
+        assert spec.get("rough_min", 0.0) >= 0.6, \
+            f"{key}: no roughness floor ({spec.get('rough_min')})"
 
     print(f"matlib self-test OK — {len(MATERIALS)} materials on Blender "
           f"{bpy.app.version_string}")

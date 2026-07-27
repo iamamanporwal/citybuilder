@@ -22,30 +22,51 @@ bound, and coverage ≥ COVERAGE.
 import math
 
 try:
-    from . import geom
+    from . import geom, profile
 except ImportError:
     import geom
+    import profile
 
 SAMPLE_STEP = 10.0     # m between probe stations along the candidate way
 COVERAGE = 0.6         # fraction of stations that must match the same host
+SIDEWALK_COVERAGE = 0.45  # ... relaxed for ways OSM already tags as pavements
 BEARING_TOL_DEG = 20.0 # |angle between ways| tolerance
+BEARING_TOL_WALK = 45.0  # ... looser for tagged pavements: they bend at corners
 SIDE_CONSIST = 0.8     # fraction of matching stations on the majority side
 SIDEPATH_EXTRA = 6.0   # max verge gap between host edge and sidepath edge (m)
+SIDEWALK_SLACK = 1.5   # a tagged pavement inside host frame + this = duplicate
+BURIED_COVERAGE = 0.98    # a way this fully inside street frames is buried in them
 DUAL_GAP_FACTOR = 0.8  # dual match when centreline gap < (wA+wB) * this
 MEDIAN_CLEAR = 0.3     # each clamped edge stops this short of the median (m)
 MIN_CARRIAGEWAY = 4.5  # never clamp a carriageway narrower than this (m)
+MIN_STATIONS = 3       # a candidate needs this many probes to vote
+STATION_MIN_STEP = 1.5 # ... so short ways sample finer instead of being skipped
 
 _PATH_CLASSES = {"cycleway", "footway"}
+# Classes that can HOST a sidepath. `pedestrian` is frameless but is still a
+# paved surface, and in an old town it is the host of hundreds of separately
+# mapped pavements — leaving it out was half the missed recall.
+_HOST_EXCLUDED = {"footway", "cycleway"}
 _COS_TOL = math.cos(math.radians(BEARING_TOL_DEG))
+_COS_TOL_WALK = math.cos(math.radians(BEARING_TOL_WALK))
 
 
 def _stations(pts, step=SAMPLE_STEP):
-    """(point, unit direction) samples along a polyline, ~step m apart."""
+    """(point, unit direction) samples along a polyline, ~step m apart.
+
+    The step shrinks (to STATION_MIN_STEP) on short ways so they still produce
+    MIN_STATIONS probes. With a fixed 10 m step every pavement shorter than
+    ~20 m produced 2 stations and was silently never matched — and OSM splits
+    pavements at every crossing, so that was most of them.
+    """
     cum = geom.arc_lengths(pts)
     total = cum[-1]
     if total < 1e-6:
         return []
-    n = max(2, int(total / step) + 1)
+    step = max(STATION_MIN_STEP, min(step, total / (MIN_STATIONS - 1)))
+    # a 2 m kerb-corner connector is still a pavement: never sample it with
+    # fewer than MIN_STATIONS probes just because it is short
+    n = max(MIN_STATIONS, int(total / step) + 1)
     out = []
     j = 1
     for k in range(n):
@@ -91,12 +112,22 @@ def _nearest_on(grid, p, exclude_ri):
     return best
 
 
-def _match(roads, src_ri, grid, gap_fn, anti_parallel=False):
+def _match(roads, src_ri, grid, gap_fn, anti_parallel=False, coverage=COVERAGE,
+           any_host=False, cos_tol=_COS_TOL):
     """Probe src road against the index. Returns (host_ri, side, mean_gap)
-    when one host matches with enough coverage and side consistency."""
+    when one host matches with enough coverage and side consistency.
+
+    `any_host` pools coverage across ALL matched hosts instead of requiring one
+    host to carry it, and drops the side-consistency test. That is the rule for
+    a way OSM already tags as a pavement: OSM splits pavements at every
+    crossing, so a piece routinely wraps a corner and belongs to *two* streets —
+    both of which draw their own pavement, so either way it is a duplicate. With
+    the single-host rule those corner pieces stayed and were 857 of the
+    remaining overlap samples.
+    """
     src = roads[src_ri]
     stations = _stations(src["pts"])
-    if len(stations) < 3:
+    if len(stations) < MIN_STATIONS:
         return None
     votes = {}
     for p, d in stations:
@@ -105,7 +136,7 @@ def _match(roads, src_ri, grid, gap_fn, anti_parallel=False):
             continue
         ri, dist, hd, side = hit
         dot = d[0] * hd[0] + d[1] * hd[1]
-        aligned = (-dot if anti_parallel else abs(dot)) > _COS_TOL
+        aligned = (-dot if anti_parallel else abs(dot)) > cos_tol
         if not aligned or dist > gap_fn(src, roads[ri]):
             continue
         rec = votes.setdefault(ri, {"n": 0, "gap": 0.0, "sides": 0})
@@ -115,9 +146,10 @@ def _match(roads, src_ri, grid, gap_fn, anti_parallel=False):
     if not votes:
         return None
     host_ri, rec = max(votes.items(), key=lambda kv: kv[1]["n"])
-    if rec["n"] / len(stations) < COVERAGE:
+    matched = sum(v["n"] for v in votes.values()) if any_host else rec["n"]
+    if matched / len(stations) < coverage:
         return None
-    if abs(rec["sides"]) / rec["n"] < SIDE_CONSIST * 2 - 1:
+    if not any_host and abs(rec["sides"]) / rec["n"] < SIDE_CONSIST * 2 - 1:
         return None
     # side of the HOST that the src runs along: src left-of-host => host's left
     host_side = 1 if rec["sides"] >= 0 else -1
@@ -131,7 +163,12 @@ def preprocess(roads):
     drivable = [i for i, r in enumerate(roads)
                 if r["class"] not in _PATH_CLASSES and r["class"] != "pedestrian"
                 and not r.get("tunnel") and len(r.get("pts") or []) >= 2]
+    # sidepath hosts additionally include pedestrian streets (see _HOST_EXCLUDED)
+    hosts = [i for i, r in enumerate(roads)
+             if r["class"] not in _HOST_EXCLUDED and not r.get("tunnel")
+             and len(r.get("pts") or []) >= 2]
     grid = _build_index(roads, drivable)
+    host_grid = _build_index(roads, hosts)
     info = {"absorbed": {}, "duals": []}
 
     # ---- pass 1: dual carriageways (opposite oneways, same class or name) ----
@@ -172,12 +209,56 @@ def preprocess(roads):
                               "gap": round(gap, 2), "width": roads[ai]["width"]})
 
     # ---- pass 2: sidepath absorption (after clamping, edges are honest) ----
+    # Two bounds, because the two cases mean different things:
+    #   * an untagged path parallel to a street may be a genuinely separate
+    #     route, so it must run close (host edge + SIDEPATH_EXTRA) to be absorbed;
+    #   * a way OSM tags `footway=sidewalk` IS that street's pavement by
+    #     definition, so anything inside the host's finished frame plus a little
+    #     slack is a duplicate of the sidewalk we already build.
+    def _gap_generic(s, h):
+        return h["width"] / 2 + s["width"] / 2 + SIDEPATH_EXTRA
+
+    def _host_frame(h):
+        return profile.frame_half(h.get("width"), h.get("class"),
+                                  h.get("surface"), framed=True,
+                                  bridge=h.get("bridge"), at_junction=False)
+
+    def _gap_sidewalk(s, h):
+        return _host_frame(h) + SIDEWALK_SLACK
+
+    def _gap_inside_frame(s, h):
+        return _host_frame(h)
+
     removed = set()
     for pi, p in enumerate(roads):
-        if p["class"] not in _PATH_CLASSES or p.get("bridge") or p.get("tunnel"):
+        if p.get("bridge") or p.get("tunnel"):
             continue
-        m = _match(roads, pi, grid,
-                   lambda s, h: h["width"] / 2 + s["width"] / 2 + SIDEPATH_EXTRA)
+        tagged_walk = p.get("path_kind") == "sidewalk"
+        if p["class"] not in _PATH_CLASSES and not tagged_walk:
+            continue
+        if tagged_walk:
+            m = _match(roads, pi, host_grid, _gap_sidewalk,
+                       coverage=SIDEWALK_COVERAGE, any_host=True,
+                       cos_tol=_COS_TOL_WALK)
+        else:
+            m = _match(roads, pi, grid, _gap_generic)
+            if not m:
+                # Untagged, but geometrically a duplicate: most of its length
+                # runs INSIDE a street's finished cross-section, i.e. it is
+                # drawn on the pavement that street already builds. Two
+                # surfaces on the same ground is the flicker, so the street
+                # wins. The bearing test (45 deg) keeps genuine crossing paths.
+                m = _match(roads, pi, host_grid, _gap_inside_frame,
+                           coverage=COVERAGE, any_host=True,
+                           cos_tol=_COS_TOL_WALK)
+        if not m:
+            # Last rule, and the one that catches kerb links: a way whose WHOLE
+            # length lies inside street frames is buried in pavement those
+            # streets already build, whatever its bearing. A way that genuinely
+            # crosses a street sticks out past both frames and so never
+            # qualifies — which is why no bearing test is needed here.
+            m = _match(roads, pi, host_grid, _gap_inside_frame,
+                       coverage=BURIED_COVERAGE, any_host=True, cos_tol=-1.0)
         if not m:
             continue
         host_ri, side, gap = m
@@ -187,7 +268,7 @@ def preprocess(roads):
             continue
         removed.add(pi)
         info["absorbed"][p["id"]] = host["id"]
-        if p["class"] == "cycleway":
+        if p["class"] == "cycleway" and not tagged_walk:
             host.setdefault("sidepaths", []).append(
                 {"side": side, "kind": "cycleway",
                  "width": max(1.5, min(3.5, p["width"]))})
@@ -200,12 +281,14 @@ def preprocess(roads):
 # ---- self-tests -----------------------------------------------------------------
 
 if __name__ == "__main__":
-    def road(id, pts, cls="secondary", width=9.0, oneway=False, name=None):
+    def road(id, pts, cls="secondary", width=9.0, oneway=False, name=None,
+             path_kind=None):
         return {"id": id, "class": cls, "width": width, "lanes": 2,
                 "oneway": oneway, "roundabout": False, "pts": pts,
                 "node_ids": [], "bridge": False, "tunnel": False, "layer": 0,
                 "name": name, "surface": None, "structure": None,
-                "wikidata": None, "maxspeed": None, "elev": None}
+                "wikidata": None, "maxspeed": None, "elev": None,
+                "path_kind": path_kind}
 
     # 1. cycleway parallel on the left (+y) of a secondary → absorbed w/ band
     roads = [
@@ -265,4 +348,39 @@ if __name__ == "__main__":
                road(2, [(0, 7), (200, 7)], cls="cycleway", width=3.0)]
     assert preprocess(roads_a)[0] == preprocess(roads_b)[0]
     print("test 5 OK (deterministic)")
+
+    # ---- roads-v3 §2.6 recall: tagged pavements, short ways, ped hosts -----
+    # 6. a 12 m `footway=sidewalk` stub: too short to produce 3 stations at the
+    #    old fixed 10 m step, so it was never even probed. Now absorbed.
+    roads = [road(1, [(0, 0), (200, 0)], cls="residential", width=7.0),
+             road(2, [(20, 5.2), (32, 5.2)], cls="footway", width=2.0,
+                  path_kind="sidewalk")]
+    r2, info = preprocess(roads)
+    assert info["absorbed"] == {2: 1}, info
+    assert len(_stations([(20, 5.2), (32, 5.2)])) >= MIN_STATIONS
+    print("test 6 OK (12 m tagged pavement absorbed - short-way sampling)")
+
+    # 7. pedestrian streets can host a pavement (old-town case)
+    roads = [road(1, [(0, 0), (120, 0)], cls="pedestrian", width=5.0),
+             road(2, [(0, 3.4), (120, 3.4)], cls="footway", width=2.0,
+                  path_kind="sidewalk")]
+    r2, info = preprocess(roads)
+    assert info["absorbed"] == {2: 1}, info
+    print("test 7 OK (pedestrian street hosts its own pavement)")
+
+    # 8. a pavement 12 m out is NOT this street's pavement (frame + slack bound)
+    roads = [road(1, [(0, 0), (200, 0)], cls="residential", width=7.0),
+             road(2, [(0, 12.0), (200, 12.0)], cls="footway", width=2.0,
+                  path_kind="sidewalk")]
+    r2, info = preprocess(roads)
+    assert info["absorbed"] == {}, info
+    assert len(r2) == 2
+    print("test 8 OK (far pavement kept - frame-relative gap bound)")
+
+    # 9. untagged footways keep the stricter generic bound
+    roads = [road(1, [(0, 0), (200, 0)], cls="residential", width=7.0),
+             road(2, [(0, 9.0), (200, 9.0)], cls="footway", width=2.0)]
+    r2, info = preprocess(roads)
+    assert info["absorbed"] == {2: 1}, "within host edge + 6 m"
+    print("test 9 OK (untagged path still uses the generic bound)")
     print("ALL roadmerge self-tests passed")
