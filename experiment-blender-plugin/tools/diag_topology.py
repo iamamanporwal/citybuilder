@@ -274,7 +274,8 @@ def junction_health(juncs):
         if lay.get("fallback"):
             rep["pads_fallback"] += 1
         area = geom.ring_area_m2(ring)
-        if area < 8.0:
+        wmax = max([a["width"] for a in arms] or [4.0])
+        if area < 0.6 * wmax * wmax:
             rep["pads_tiny"] += 1
         if _ring_self_intersects(ring):
             rep["pads_self_intersecting"] += 1

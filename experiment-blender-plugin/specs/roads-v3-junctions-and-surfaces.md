@@ -433,21 +433,45 @@ surface authority in Phase D. Frame overlap is now dominated by genuinely overla
 *drivable* stubs and orphan pavements with no host in the scene; clipping, not merging, is
 the right tool, which is also Phase D.
 
-### Phase C — junction kit v2 (1.5 sessions)
+### Phase C — junction kit v2 — **core done** (islands/roundabouts/arrows pending)
 
-1. `junction_kit.py` (new, pure): `family_of()`, `leg_mouth()`, `kerb_return()`,
-   `leg_apron()`, `core_tin()`, `crossing()`, `stop_bar()`, `arrows()`, `island()`,
-   `curb_ramp()`, `turning_head()`, `roundabout()`.
-2. `junctions.build_junction()` becomes a thin dispatcher over the families; `pad_layout`
-   / `pad_plane` retained for the fallback path and for `decals`/`props_gen` (both consume
-   them today).
-3. Materials from legs (J4); wear/variation.
-4. Junction-owned markings with the §2.5 dimensions; consume OSM crossing hints.
-5. Curb ramps + tactile pads; islands; roundabouts.
-6. *(optional)* junction instancing cache + `.blend` asset library.
-7. Per-family self-tests: pad ring simple (no self-intersection), band width ±1 mm,
-   mouth weld error 0, no two faces within 3 cm, return radius ≥ table − clamp, turn-path
-   curvature ≤ limit, determinism (`build == rebuild`).
+1. [x] `junction_kit.py` (new, pure): `family_of`, `mouth_corners`, `kerb_return`,
+       `apron`, `surface_fn`, `offset_corner`, `_corner_band`, `_turning_head`,
+       `pad_material`, `merge_parallel_legs`. 13 self-tests.
+2. [x] `junctions.build_junction(j, kit=True)` is a dispatcher; the v0.8 pad is kept as
+       `_build_junction_v08` for A/B renders and still carries its own tests.
+3. [x] `roadnet`: `RETURN_ROOM` — the trim now also leaves the straight a tangent arc
+       needs (carriageway wedge + 0.8 R, capped at 1.6 frame halves). Without it a 5 m
+       design radius clamped to 2.2 m on a 7 m street, which is a notch, not a corner.
+4. [x] `roadnet`: junction consolidation is now **road-based** — two junctions merge when
+       their own trims plus `MIN_KEEP` exceed the length of the road joining them, i.e.
+       when no ribbon can survive between them. A radius rule cannot express that (a pad
+       reaches far along its arms and hardly at all sideways).
+5. [x] Pad material from the legs (`paver` in a cobbled old town, not `asphalt_old`).
+6. [x] `profile.approach_markings` (§2.5): full-width zebra (0.5 m stripes at 1.0 m
+       pitch, 3 m deep, 0.3 m kerb clearance) + a stop bar across the whole approach
+       half, both on the ribbon so they land on its crowned graded surface; OSM
+       `footway=crossing` records drive presence and style.
+7. [x] `merge_parallel_legs`: legs leaving within 20° are one leg for the ring walk.
+8. [ ] Islands on skew/multi legs, mini-roundabouts, turn arrows from `turn:lanes`, curb
+       ramps + tactile pads, junction instancing cache.
+
+**Measured (Prague 400 m, `tools/diag_topology.py`):**
+
+| Metric | v0.8 pad | Kit |
+|---|---|---|
+| pad rings that self-intersect | 22 | **0** |
+| pads needing a convex-hull fallback | n/a | **4** of 275 |
+| pads too small for their legs | 47 | **6** |
+| pad ↔ ribbon weld error | 15 mm + up to 70 mm crown mismatch | **0.000 mm** |
+| kerb band width error around a corner | up to 100 % (pinches) | **0.000 mm** |
+| kerb returns built | 0 (fillets only) | **620** (44 below 1.2 m, all footpath corners) |
+| junctions | 293 | 275 (road-based merge) |
+| coplanar samples, cross-object | 43 | **21** |
+| coplanar samples, intra-object | 2 | **1** |
+| any two surfaces within 5 cm | 53 | **33** |
+| on-screen z-fight | 16.4 ppm | **16.1 ppm** |
+| build time | 3.1 s | 3.6 s |
 
 ### Phase D — surface authority + paint (1 session)
 

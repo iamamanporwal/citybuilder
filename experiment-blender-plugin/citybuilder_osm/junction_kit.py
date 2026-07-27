@@ -67,6 +67,7 @@ RETURN_R_MIN = 1.2       # below this a corner is chamfered instead
 RETURN_FIT = 0.92        # tangent point may use this much of the available leg
 RETURN_SEGS = 6          # arc subdivisions (per 90 deg, scaled by sweep)
 PARALLEL_CROSS = 0.12    # |dir_a x dir_b| below this = through pair, no corner
+ARM_MERGE_DEG = 20.0     # legs within this bearing are ONE leg for the pad ring
 SKEW_3C = 0.50           # |cos| between legs above this = skew: 3-centre curve
 SKEW_R_FACTOR = 0.55     # ... whose entry/exit arcs use this fraction of R
 
@@ -145,6 +146,78 @@ def family_of(j):
 def _sorted_arms(j):
     return sorted(j.get("arms") or (),
                   key=lambda a: math.atan2(a["dir"][1], a["dir"][0]))
+
+
+def merge_parallel_legs(arms, centre):
+    """Collapse legs that leave the junction on the same bearing into one leg.
+
+    OSM routinely attaches two ways to one node in almost the same direction: a
+    pedestrian street and the footway drawn alongside it, or two halves of a
+    living street. Their mouths overlap laterally, so a CCW ring walk that
+    treats them as separate legs self-crosses — every hull fallback measured on
+    the Prague tile was this case (bearing gaps of 1-19 degrees).
+
+    The group becomes one leg whose mouth reaches the OUTERMOST member (so the
+    pad covers every ribbon end, never leaving a hole) and spans the union of
+    their lateral extents. The original arms stay in the JunctionDesc, so
+    `surface_fn` still welds the pad to each of them individually.
+    """
+    if len(arms) < 2:
+        return list(arms)
+    order = sorted(arms, key=lambda a: math.atan2(a["dir"][1], a["dir"][0]))
+    groups = [[order[0]]]
+    for a in order[1:]:
+        prev = groups[-1][-1]
+        if _bearing_gap(prev["dir"], a["dir"]) <= ARM_MERGE_DEG:
+            groups[-1].append(a)
+        else:
+            groups.append([a])
+    # the walk is cyclic: the last group may continue into the first
+    if (len(groups) > 2
+            and _bearing_gap(groups[-1][-1]["dir"], groups[0][0]["dir"])
+            <= ARM_MERGE_DEG):
+        groups[0] = groups[-1] + groups[0]
+        groups.pop()
+    out = []
+    for g in groups:
+        out.append(g[0] if len(g) == 1 else _fuse(g, centre))
+    return out
+
+
+def _bearing_gap(da, db):
+    """Absolute angle between two unit directions, in degrees."""
+    dot = max(-1.0, min(1.0, da[0] * db[0] + da[1] * db[1]))
+    return math.degrees(math.acos(dot))
+
+
+def _fuse(group, centre):
+    """One synthetic leg covering a group of near-parallel legs."""
+    wsum = sum(max(0.5, a["width"]) for a in group)
+    dx = sum(a["dir"][0] * max(0.5, a["width"]) for a in group) / wsum
+    dy = sum(a["dir"][1] * max(0.5, a["width"]) for a in group) / wsum
+    d = _norm((dx, dy))
+    r = _perp(d)
+    s_max = -1e18
+    t_lo, t_hi = 1e18, -1e18
+    for a in group:
+        vx, vy = a["p"][0] - centre[0], a["p"][1] - centre[1]
+        s = vx * d[0] + vy * d[1]
+        t = vx * r[0] + vy * r[1]
+        h = _half(a)
+        s_max = max(s_max, s)
+        t_lo = min(t_lo, t - h)
+        t_hi = max(t_hi, t + h)
+    t_mid = (t_lo + t_hi) / 2.0
+    lead = max(group, key=lambda a: a["width"])
+    fused = dict(lead)
+    fused["dir"] = d
+    fused["p"] = (centre[0] + d[0] * s_max + r[0] * t_mid,
+                  centre[1] + d[1] * s_max + r[1] * t_mid)
+    fused["width"] = max(0.5, (t_hi - t_lo) - 2.0 * REVEAL_W)
+    fused["z"] = sum(float(a.get("z") or 0.0) * max(0.5, a["width"])
+                     for a in group) / wsum
+    fused["fused"] = [a.get("seg_idx") for a in group]
+    return fused
 
 
 def _half(arm):
@@ -406,11 +479,15 @@ def apron(j):
             mouth corner, then that corner's kerb return to the next leg.
     corners [(pts, normals, limits, arm_a, arm_b)] — one per corner that exists.
     """
-    arms = _sorted_arms(j)
     fam = family_of(j)
-    if len(arms) == 0:
+    all_arms = _sorted_arms(j)
+    if len(all_arms) == 0:
         return {"ring": [], "corners": [], "arms": [], "family": fam,
                 "fallback": True}
+    if len(all_arms) == 1:
+        return _turning_head(j, all_arms[0], fam)
+    # legs leaving on the same bearing are one leg for the ring walk
+    arms = merge_parallel_legs(all_arms, j["center"])
     if len(arms) == 1:
         return _turning_head(j, arms[0], fam)
 
@@ -435,7 +512,7 @@ def apron(j):
         # hull of the mouth corners is always simple and always covers every
         # mouth, which is what the pad has to do.
         pts = []
-        for a in arms:
+        for a in all_arms:
             lo, hi = mouth_corners(a)
             pts.extend((lo, hi))
         return {"ring": _hull(pts), "corners": [], "arms": arms,
