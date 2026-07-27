@@ -25,7 +25,7 @@ sys.path.insert(0, PKG)   # import the pure modules without pulling in bpy
 
 import elevation  # noqa: E402
 import geom  # noqa: E402
-import junctions  # noqa: E402
+import junction_kit  # noqa: E402
 import overpass  # noqa: E402
 import profile as roadprofile  # noqa: E402
 import roadprep  # noqa: E402
@@ -40,10 +40,12 @@ PEDESTRIAN = {"footway", "path", "cycleway", "steps", "pedestrian", "track",
 GATES = {
     "interior_intersections": (0, "intersections at way-interior nodes"),
     "frame_overlap_pct": (0.5, "ribbon length inside an unrelated frame (%)"),
-    "pads_le1_arm": (0, "junction pads with <=1 arm"),
     "pads_tiny": (0, "junction pads under 8 m2"),
     "junction_pads_colliding": (0, "junction pairs whose pads collide"),
     "pads_self_intersecting": (0, "junction pads whose ring self-intersects"),
+    "pads_fallback": (0, "junctions that fell back to a convex-hull pad"),
+    "weld_error_mm": (1.0, "pad-to-ribbon weld error (mm)"),
+    "band_error_mm": (1.0, "kerb band width error around a return (mm)"),
 }
 
 
@@ -238,36 +240,73 @@ def _ring_self_intersects(ring, eps=1e-9):
 
 
 def junction_health(juncs):
-    """Per-pad shape defects: no arms, tiny, skew, self-intersecting, spikes."""
+    """Per-junction shape quality, measured on the KIT geometry that renders.
+
+    Reports the defects roads-v3 §2 exists to remove: rings that fold over,
+    corners that had to fall back to a convex hull, pads too small to be a
+    junction, kerb returns clamped below a driveable radius, and any gap between
+    the pad surface and the ribbon end it must weld to.
+    """
     rep = {"junctions": len(juncs), "pads_le1_arm": 0, "pads_tiny": 0,
-           "pads_skew": 0, "pads_self_intersecting": 0,
-           "degree_hist": {}, "arms_hist": {}, "areas": []}
+           "pads_skew": 0, "pads_self_intersecting": 0, "pads_fallback": 0,
+           "returns": 0, "returns_below_min": 0, "weld_error_mm": 0.0,
+           "band_error_mm": 0.0, "degree_hist": {}, "arms_hist": {},
+           "family_hist": {}, "areas": []}
     rep["degree_hist"] = dict(sorted(Counter(j["degree"] for j in juncs).items()))
     rep["arms_hist"] = dict(sorted(Counter(len(j["arms"]) for j in juncs).items()))
+    rep["family_hist"] = dict(sorted(Counter(junction_kit.family_of(j)
+                                             for j in juncs).items()))
     worst = []
+    weld = band = 0.0
     for j in juncs:
         arms = j.get("arms") or ()
         if len(arms) <= 1:
             rep["pads_le1_arm"] += 1
         try:
-            lay = junctions.pad_layout(j)
+            lay = junction_kit.apron(j)
         except Exception:
             rep["pads_self_intersecting"] += 1
             continue
         ring = lay["ring"]
+        if len(ring) < 3:
+            rep["pads_tiny"] += 1
+            continue
+        if lay.get("fallback"):
+            rep["pads_fallback"] += 1
         area = geom.ring_area_m2(ring)
         if area < 8.0:
             rep["pads_tiny"] += 1
         if _ring_self_intersects(ring):
             rep["pads_self_intersecting"] += 1
-        if len(arms) >= 2:
-            bearings = sorted(math.atan2(a["dir"][1], a["dir"][0]) for a in arms)
-            gaps = [(bearings[(i + 1) % len(bearings)] - bearings[i]) % (2 * math.pi)
-                    for i in range(len(bearings))]
-            if math.degrees(min(gaps)) < 25.0:
-                rep["pads_skew"] += 1
+        # the surface must equal each arm's ribbon height ON its mouth line
+        zf = junction_kit.surface_fn(j)
+        for a in arms:
+            if a.get("z") is None:
+                continue
+            for p in junction_kit.mouth_corners(a):
+                weld = max(weld, abs(zf(p[0], p[1]) - float(a["z"])))
+        # kerb bands must hold their width all the way round a return
+        for pts, nrm, lim, aa, bb in lay["corners"]:
+            rep["returns"] += 1
+            arc = [(p, n) for p, n, l in zip(pts, nrm, lim) if l is not None]
+            if len(arc) >= 3:
+                dn = math.hypot(arc[1][1][0] - arc[0][1][0],
+                                arc[1][1][1] - arc[0][1][1])
+                if dn > 1e-9:
+                    r_fit = math.hypot(arc[0][0][0] - arc[1][0][0],
+                                       arc[0][0][1] - arc[1][0][1]) / dn
+                    if r_fit < junction_kit.RETURN_R_MIN:
+                        rep["returns_below_min"] += 1
+            cw = junction_kit._bands_of(aa)[0]
+            off = junction_kit.offset_corner(pts, nrm, lim, cw)
+            for p, q, l in zip(pts, off, lim):
+                if l is not None and cw > l:
+                    continue          # capped on purpose (tight return)
+                band = max(band, abs(math.hypot(q[0] - p[0], q[1] - p[1]) - cw))
         worst.append((round(area, 1), len(arms), [round(a["width"], 1) for a in arms],
                       (round(j["center"][0], 1), round(j["center"][1], 1))))
+    rep["weld_error_mm"] = round(weld * 1000.0, 4)
+    rep["band_error_mm"] = round(band * 1000.0, 4)
     worst.sort(reverse=True)
     rep["areas"] = worst[:8]
     # Pads that COLLIDE, not merely pads that are near each other: two junctions
@@ -408,9 +447,13 @@ def _print(rep):
     j = rep["junctions"]
     print(f"\n[5] junctions: {j['junctions']}")
     print(f"    degree {j['degree_hist']}   arms {j['arms_hist']}")
-    print(f"    pads with <=1 arm: {j['pads_le1_arm']}   under 8 m2: {j['pads_tiny']}"
-          f"   skew <25 deg: {j['pads_skew']}"
+    print(f"    families {j['family_hist']}")
+    print(f"    turning heads (1 arm): {j['pads_le1_arm']}   under 8 m2: "
+          f"{j['pads_tiny']}   hull fallbacks: {j['pads_fallback']}"
           f"   self-intersecting: {j['pads_self_intersecting']}")
+    print(f"    kerb returns: {j['returns']} ({j['returns_below_min']} below "
+          f"{junction_kit.RETURN_R_MIN} m)   weld error {j['weld_error_mm']:.3f} mm"
+          f"   band error {j['band_error_mm']:.3f} mm")
     print(f"    junction pads COLLIDING: {j['junction_pads_colliding']}"
           f"   (pairs within 20 m: {j['junction_pairs_close']})")
     for area, na, widths, c in j["areas"][:5]:
