@@ -67,6 +67,26 @@ NODE_PROP_KINDS = {
     ("highway", "crossing"): "crossing",
 }
 
+# --- retail POIs: WHERE the shops actually are ---------------------------------
+# Ground-floor retail is placed from these, not guessed per street. Measured on
+# Prague Staré Město r=500: 604 shop=* + 612 food amenities, and the densest 25 %
+# of 40 m cells hold 47 % of them — so the real data is both present and uneven,
+# which is what keeps shopfronts off every street without a magic threshold.
+POI_AMENITIES = ("cafe", "restaurant", "bar", "pub", "fast_food", "pharmacy",
+                 "bank", "ice_cream", "theatre", "cinema")
+# coarse family per POI, used to pick signage/awning/interior treatment
+POI_FAMILY = {
+    "cafe": "food", "restaurant": "food", "bar": "food", "pub": "food",
+    "fast_food": "food", "ice_cream": "food", "bakery": "food",
+    "confectionery": "food", "butcher": "food", "greengrocer": "food",
+    "deli": "food", "cheese": "food", "wine": "food", "alcohol": "food",
+    "theatre": "culture", "cinema": "culture", "books": "culture",
+    "art": "culture", "antiques": "culture", "music": "culture",
+    "pharmacy": "service", "bank": "service", "hairdresser": "service",
+    "laundry": "service", "travel_agency": "service", "optician": "service",
+}
+POI_FAMILY_DEFAULT = "retail"          # clothes, gift, jewelry, shoes, ...
+
 # landuse polygons kept as ZONES (recognizer + vegetation), never rendered
 ZONE_KINDS = frozenset(("residential", "commercial", "retail", "industrial"))
 
@@ -121,7 +141,9 @@ def area_kind(tags):
 
 
 def build_query_ways(south, west, north, east, trees=True, props=True):
-    """The mandatory request: ways + nodes only (fast even on heavy scenes)."""
+    """The mandatory request: ways + nodes only (fast even on heavy scenes).
+
+    Retail POIs are deliberately NOT here — see build_query_pois."""
     bbox = f"({south:.6f},{west:.6f},{north:.6f},{east:.6f})"
     hw = "|".join(ROAD_CLASSES)
     parts = [
@@ -144,6 +166,29 @@ def build_query_ways(south, west, north, east, trees=True, props=True):
         parts.append(
             f'node["highway"~"^(street_lamp|bus_stop|traffic_signals|stop|give_way|crossing)$"]{bbox};')
     return f"[out:json][timeout:120];({''.join(parts)});out body geom;"
+
+
+def build_query_pois(south, west, north, east):
+    """Retail POIs — a SEPARATE best-effort request.
+
+    Deliberately not folded into build_query_ways: ground-floor shops are an
+    enhancement, and adding four more clauses to the mandatory union made a
+    congested Overpass 504 the whole build. Kept apart, a POI timeout costs the
+    shopfronts and nothing else.
+
+    Both node and way forms are asked for, because a shop is as often mapped on
+    its building way as on a POI node; ways return geometry, so a centroid gives
+    a position either way.
+    """
+    bbox = f"({south:.6f},{west:.6f},{north:.6f},{east:.6f})"
+    amen = "|".join(POI_AMENITIES)
+    parts = [
+        f'node["shop"]{bbox};',
+        f'way["shop"]{bbox};',
+        f'node["amenity"~"^({amen})$"]{bbox};',
+        f'way["amenity"~"^({amen})$"]{bbox};',
+    ]
+    return f"[out:json][timeout:90];({''.join(parts)});out body geom;"
 
 
 def build_query_relations(south, west, north, east):
@@ -180,13 +225,15 @@ def _post(query, timeout_s):
     raise RuntimeError(f"All Overpass mirrors failed: {last_err}")
 
 
-def fetch(south, west, north, east, trees=True, props=True, timeout_s=150):
+def fetch(south, west, north, east, trees=True, props=True, shops=True,
+          timeout_s=150):
     """Two-request fetch: ways+nodes (mandatory) then relations (best-effort).
 
     Heavy scenes (e.g. boxes touching national-park relations) used to 502 the
     whole build; now they just lose the giant relation polygons.
     """
-    elements = _post(build_query_ways(south, west, north, east, trees, props), timeout_s)
+    elements = _post(build_query_ways(south, west, north, east, trees, props),
+                     timeout_s)
     try:
         rel = _post(build_query_relations(south, west, north, east), timeout_s=110)
         seen = {(e.get("type"), e.get("id")) for e in elements}
@@ -194,6 +241,14 @@ def fetch(south, west, north, east, trees=True, props=True, timeout_s=150):
     except Exception as e:
         print(f"[citybuilder] relations fetch failed — continuing without: {e}",
               file=sys.stderr)
+    if shops:
+        try:
+            poi = _post(build_query_pois(south, west, north, east), timeout_s=110)
+            seen = {(e.get("type"), e.get("id")) for e in elements}
+            elements.extend(e for e in poi if (e.get("type"), e.get("id")) not in seen)
+        except Exception as e:
+            print(f"[citybuilder] shop POI fetch failed — building without "
+                  f"ground-floor shops: {e}", file=sys.stderr)
     return elements
 
 
@@ -251,6 +306,23 @@ def _building_rec(tags, oid, ring, holes, part=False):
         "height_tagged": bool(tags.get("height") or tags.get("building:height")
                               or tags.get("building:levels")),
     }
+
+
+def poi_kind(tags):
+    """shop=/amenity= value this element counts as retail for, or None."""
+    s = tags.get("shop")
+    if s and s != "no":
+        return s
+    a = tags.get("amenity")
+    return a if a in POI_AMENITIES else None
+
+
+def _poi_rec(tags, oid, pos, kind):
+    return {"kind": kind,
+            "family": POI_FAMILY.get(kind, POI_FAMILY_DEFAULT),
+            "pos": pos,
+            "name": tags.get("name"),
+            "id": oid}
 
 
 def _maxspeed_kmh(tags):
@@ -368,7 +440,7 @@ def _assign_holes(outers, inners):
 def parse(elements, to_xy, center=None):
     """Raw Overpass elements → Graph v2 dict (see SPEC.md)."""
     graph = {"buildings": [], "roads": [], "rails": [], "areas": [],
-             "trees": [], "props": [], "zones": [], "structures": [],
+             "trees": [], "props": [], "pois": [], "zones": [], "structures": [],
              "center": center or {}}
 
     def project_ring(latlon_ring):
@@ -389,6 +461,11 @@ def parse(elements, to_xy, center=None):
                 graph["structures"].append(
                     {"kind": tags["man_made"], "pos": to_xy(el["lat"], el["lon"]),
                      "height": _float_tag(tags.get("height")), "id": el["id"]})
+                continue
+            pk = poi_kind(tags)
+            if pk:
+                graph["pois"].append(
+                    _poi_rec(tags, el["id"], to_xy(el["lat"], el["lon"]), pk))
                 continue
             for (k, v), kind in NODE_PROP_KINDS.items():
                 if tags.get(k) == v:
@@ -430,6 +507,17 @@ def parse(elements, to_xy, center=None):
             continue
         closed = (pts_geo[0]["lat"] == pts_geo[-1]["lat"]
                   and pts_geo[0]["lon"] == pts_geo[-1]["lon"])
+
+        # A shop mapped on its building way is BOTH a POI and a building, so
+        # record the POI here and fall through — no `continue`.
+        pk = poi_kind(tags)
+        if pk:
+            # drop the repeated closing vertex, or it biases the centroid
+            ring_geo = pts_geo[:-1] if closed and len(pts_geo) > 2 else pts_geo
+            xy = [to_xy(p["lat"], p["lon"]) for p in ring_geo]
+            graph["pois"].append(_poi_rec(
+                tags, el["id"],
+                (sum(p[0] for p in xy) / len(xy), sum(p[1] for p in xy) / len(xy)), pk))
 
         if tags.get("man_made") in STRUCTURE_KINDS and closed:
             ring = project_ring(pts_geo)
@@ -536,6 +624,19 @@ if __name__ == "__main__":
          "geometry": g([(0.004, -0.0002), (0.004, 0.0002)]), "nodes": [20, 21]},
         {"type": "way", "id": 14, "tags": {"highway": "footway", "footway": "sidewalk"},
          "geometry": g([(0.0, 0.0001), (0.01, 0.0001)]), "nodes": [22, 23]},
+        # retail POIs: a node shop, a food amenity, and a shop mapped ON its
+        # building way (must yield BOTH a building and a POI)
+        {"type": "node", "id": 30, "lat": 0.3, "lon": 0.3,
+         "tags": {"shop": "clothes", "name": "Moda"}},
+        {"type": "node", "id": 31, "lat": 0.31, "lon": 0.31,
+         "tags": {"amenity": "cafe", "name": "Kavarna"}},
+        {"type": "node", "id": 32, "lat": 0.32, "lon": 0.32,
+         "tags": {"amenity": "fuel"}},          # not a retail amenity -> ignored
+        {"type": "node", "id": 33, "lat": 0.33, "lon": 0.33,
+         "tags": {"shop": "no"}},               # explicit no -> ignored
+        {"type": "way", "id": 34,
+         "tags": {"building": "retail", "shop": "supermarket", "name": "Bily"},
+         "geometry": g(sq)},
         {"type": "relation", "id": 6, "tags": {"building": "yes"}, "members": [
             {"type": "way", "role": "outer",
              "geometry": g([(0, 0), (0.002, 0), (0.002, 0.002), (0, 0.002), (0, 0)])},
@@ -545,7 +646,7 @@ if __name__ == "__main__":
         ]},
     ]
     gr = parse(elements, xy)
-    assert len(gr["buildings"]) == 3
+    assert len(gr["buildings"]) == 4       # +1: the shop-tagged retail building
     b = gr["buildings"][0]
     assert b["height"] == 5 * LEVEL_M and b["roof_shape"] == "gabled" and b["kind"] == "residential"
     assert b["btype"] == "apartments" and b["height_tagged"] and not b["part"]
@@ -555,6 +656,27 @@ if __name__ == "__main__":
     kinds = {a["kind"] for a in gr["areas"]}
     assert kinds == {"water"}, kinds  # pool rejected by whitelist
     assert gr["props"][0]["kind"] == "lamp"
+    # --- retail POIs -----------------------------------------------------------
+    pois = {p["id"]: p for p in gr["pois"]}
+    assert set(pois) == {30, 31, 34}, sorted(pois)   # fuel + shop=no excluded
+    assert pois[30]["kind"] == "clothes" and pois[30]["family"] == "retail"
+    assert pois[31]["kind"] == "cafe" and pois[31]["family"] == "food"
+    assert pois[30]["name"] == "Moda"
+    # the shop-on-a-building way is both, and its POI sits at the ring centroid
+    assert any(b["id"] == 34 for b in gr["buildings"]), "shop way lost its building"
+    assert pois[34]["kind"] == "supermarket"
+    ring34 = next(b["ring"] for b in gr["buildings"] if b["id"] == 34)
+    cx = sum(p[0] for p in ring34) / len(ring34)
+    assert abs(pois[34]["pos"][0] - cx) < 1e-6, (pois[34]["pos"], cx)
+    # POIs ride their OWN best-effort request: four more clauses on the
+    # mandatory union made a congested Overpass 504 the entire build, and shops
+    # must never be able to do that.
+    q_poi = build_query_pois(50.0, 14.0, 50.01, 14.01)
+    assert 'node["shop"]' in q_poi and 'way["shop"]' in q_poi
+    assert '"amenity"~"^(cafe|restaurant' in q_poi
+    q_ways = build_query_ways(50.0, 14.0, 50.01, 14.01)
+    assert "shop" not in q_ways, "shops must stay out of the mandatory request"
+    assert 'way["building"]' in q_ways and '"highway"' in q_ways
     # buildings v3: parts, zones, structures
     part = next(x for x in gr["buildings"] if x["part"])
     assert part["min_height"] == 12.0 and part["height"] == 30.0 \

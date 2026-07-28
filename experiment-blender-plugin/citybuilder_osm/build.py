@@ -10,6 +10,7 @@ import bpy
 
 import os
 
+from . import shopfronts
 from . import (decals, elevation, geom, junction_kit, junctions, landmarks_gen,
                lighting, matlib, overpass, profile, props_gen, recognizer,
                roadnet, roadprep, roofs, terrain, texcache, vegetation)
@@ -844,6 +845,38 @@ def build_scene(context, graph, params, progress=None):
         meshdata_to_object("Structures", st_md, subs["Landmarks"])
         counts["structures"] = n_st
     counts["landmarks"] = n_lm
+
+    # 7b. ground-floor retail: shopfronts + attached signage.
+    # Placement comes from OSM shop=/amenity= POIs (graph["pois"]), so retail
+    # lands where the city actually has retail instead of on every street.
+    tick(88, "shopfronts")
+    counts["shops"] = 0
+    if params.get("do_shops", True):
+        # Walls are built from rings pulled in by BUILDING_INSET, so plan the
+        # shopfronts on those SAME inset rings — otherwise every unit sits
+        # BUILDING_INSET proud of the facade it belongs to.
+        inset = [{**b, "ring": geom.offset_ring(b["ring"], -BUILDING_INSET)}
+                 if len(b.get("ring") or ()) >= 3 else b
+                 for b in graph["buildings"]]
+        try:
+            units = shopfronts.plan(inset, graph["roads"], graph.get("pois") or [])
+        except Exception as exc:
+            print(f"[citybuilder] shopfront planning failed: {exc}")
+            units = []
+        if units:
+            base_of = {}
+            for u in units:
+                bi = u["bld"]
+                if bi not in base_of:
+                    ring = graph["buildings"][bi]["ring"]
+                    cx = sum(p[0] for p in ring) / len(ring)
+                    cy = sum(p[1] for p in ring) / len(ring)
+                    base_of[bi] = field.sample(cx, cy)
+            smd = shopfronts.build_units(units, inset,
+                                         lambda bi: base_of.get(bi, 0.0))
+            if smd["faces"]:
+                meshdata_to_object("Shopfronts", smd, subs["Buildings"])
+                counts["shops"] = len(units)
 
     # 8. props + trees (instanced)
     tick(92, "props")

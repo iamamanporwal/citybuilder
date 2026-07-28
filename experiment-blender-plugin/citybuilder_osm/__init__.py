@@ -62,6 +62,11 @@ class CityBuilderProps(bpy.types.PropertyGroup):
     do_props: bpy.props.BoolProperty(name="Street props", default=True)
     do_trees: bpy.props.BoolProperty(name="Trees", default=True)
     do_landmarks: bpy.props.BoolProperty(name="Landmark bridges", default=True)
+    do_shops: bpy.props.BoolProperty(
+        name="Ground-floor shops", default=True,
+        description="Shopfronts, signboards, awnings and wall-mounted signage "
+                    "at street level, placed from real OSM shop/amenity data "
+                    "so retail lands where the city actually has retail")
     do_vegetation: bpy.props.BoolProperty(
         name="Greenery (verges + forests)", default=True,
         description="Roadside grass tufts and shrubs on verges, plus tree "
@@ -120,7 +125,8 @@ class CITYBUILDER_OT_build(bpy.types.Operator):
             south, west, north, east = geom.bbox_around(p.lat, p.lon, p.radius)
             wm.progress_update(2)
             elements = overpass.fetch(south, west, north, east,
-                                      trees=p.do_trees, props=p.do_props)
+                                      trees=p.do_trees, props=p.do_props,
+                                      shops=p.do_shops)
             to_xy = geom.make_projector(p.lat, p.lon)
             graph = overpass.parse(elements, to_xy,
                                    center={"lat": p.lat, "lon": p.lon,
@@ -138,6 +144,7 @@ class CITYBUILDER_OT_build(bpy.types.Operator):
                  "do_props": p.do_props,
                  "do_trees": p.do_trees,
                  "do_landmarks": p.do_landmarks,
+                 "do_shops": p.do_shops,
                  "do_vegetation": p.do_vegetation,
                  "separate_buildings": p.separate_buildings,
                  "lighting": p.lighting,
@@ -200,6 +207,7 @@ class CITYBUILDER_PT_panel(bpy.types.Panel):
         row.prop(p, "do_props")
         row.prop(p, "do_landmarks")
         box.prop(p, "do_vegetation")
+        box.prop(p, "do_shops")
         box.prop(p, "separate_buildings")
 
         look = layout.box()

@@ -826,6 +826,45 @@ def _build_lamp_head(mat):
     _set(bsdf, "Emission Strength", 3.0)
 
 
+def _build_shop_glass(mat):
+    """Shopfront glazing with the warm interior glowing through it.
+
+    ONE opaque pane whose emission varies by noise — the same trick _build_wall
+    uses for lit windows, and for the same reason. A transparent pane with a lit
+    plane behind it relies on transmission/alpha behaving identically in EEVEE
+    and Cycles, and an OPAQUE pane in front of a lit one just reads as a black
+    hole (which is exactly what the first render showed). A lit shopfront is
+    what makes a retail street look occupied rather than shuttered, so this
+    needs to be robust, not clever.
+
+    Shops are lit far more consistently than flats, so unlike the ~18 % window
+    gate every pane glows here and only the STRENGTH varies — dim display to
+    bright interior — which also stops a row of units reading as one flat wall
+    of light.
+    """
+    # Base colour is a WARM mid-dark interior, not the near-black blue-grey a
+    # real pane reflects: at 1-2 W emission a dark pane is simply washed out by
+    # daylight and the street reads as shuttered (measured — the first two
+    # renders both came back with black holes). Warm base + stronger emission
+    # holds up under midday sun AND glows properly at golden hour/dusk.
+    nt, bsdf = _reset(mat, "#6d4a26", 0.12, metal=0.0)
+    _set(bsdf, ("Specular IOR Level", "Specular"), 0.55)
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    tc.location = (-1000, -240)
+    n = _noise(nt, tc.outputs["Object"], 0.22, 2.0, (-800, -240))
+    span = _math(nt, "MULTIPLY", n.outputs["Fac"], 2.6, (-580, -240))
+    strength = _math(nt, "ADD", span.outputs[0], 1.6, (-400, -240))
+    strength.label = "shop interior brightness 1.6..4.2"
+    ramp = _ramp(nt, [(0.0, _hex_rgba("#ffb765")), (1.0, _hex_rgba("#ffeec4"))],
+                 (-580, -40))
+    nt.links.new(n.outputs["Fac"], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    em = _set(bsdf, ("Emission Color", "Emission"), _hex_rgba(_GLOW_HEX))
+    if em is not None:
+        nt.links.new(ramp.outputs["Color"], em)
+    nt.links.new(strength.outputs[0], bsdf.inputs["Emission Strength"])
+
+
 def _build_curtain(mat):
     """Curtain-wall glass tower (Buildings v3): dark glass panes + mullion grid
     from UV metres (mullions every 1.5 m, floor lines every 3.2 m), tint-attr
@@ -1229,6 +1268,12 @@ MATERIALS = {
     "landmark_steel": ("Landmark steel",  _plain("#9a9ea3", 0.55, metal=0.45)),
     "grass_card":     ("Grass card",      _build_grass_card),
     "leaf_card":      ("Leaf card",       _build_leaf_card),
+    # ground-floor retail (shopfronts.py) — what makes a street read as occupied
+    "shop_glass":     ("Shop glazing",    _build_shop_glass),
+    "shop_frame":     ("Shop frame",      _plain("#3f4a3c", 0.72)),
+    "shop_pier":      ("Shop pilaster",   _mottled("#c9c2b4", 0.86, var=0.05, scale=0.4, detail=3)),
+    "signboard":      ("Shop signboard",  _mottled("#5a4632", 0.66, var=0.10, scale=0.5, detail=3)),
+    "awning":         ("Shop awning",     _mottled("#8e3b34", 0.88, var=0.08, scale=0.6, detail=3)),
 }
 
 
