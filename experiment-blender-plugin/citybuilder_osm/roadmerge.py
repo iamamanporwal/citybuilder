@@ -156,6 +156,18 @@ def _match(roads, src_ri, grid, gap_fn, anti_parallel=False, coverage=COVERAGE,
     return host_ri, host_side, rec["gap"] / rec["n"]
 
 
+def _level(r):
+    """Effective vertical level of a way, for deciding what may merge into what.
+
+    Mirrors elevation.py's own rule (`max(layer, 1) * BRIDGE_LAYER_H`): a way
+    tagged bridge=yes with no layer tag still sits one deck up. Without that,
+    a deck pavement tagged bridge=yes/layer=(absent) would read as level 0 and
+    never merge into its own carriageway at layer 1.
+    """
+    lv = int(r.get("layer") or 0)
+    return max(lv, 1) if r.get("bridge") else lv
+
+
 def preprocess(roads):
     """roads -> (roads2, info). roads2 preserves dict shape; absorbed sidepaths
     removed, hosts annotated with `sidepaths`, dual halves annotated with
@@ -224,15 +236,25 @@ def preprocess(roads):
                                   bridge=h.get("bridge"), at_junction=False)
 
     def _gap_sidewalk(s, h):
-        return _host_frame(h) + SIDEWALK_SLACK
+        bound = _host_frame(h) + SIDEWALK_SLACK
+        if h.get("bridge"):
+            # a bridge's frame_half is the bare carriageway (no verge/footpath
+            # bands), so a deck pavement sits well outside it — fall back to the
+            # generic edge-to-edge bound or it can never be matched
+            bound = max(bound, _gap_generic(s, h))
+        return bound
 
     def _gap_inside_frame(s, h):
         return _host_frame(h)
 
     removed = set()
     for pi, p in enumerate(roads):
-        if p.get("bridge") or p.get("tunnel"):
+        if p.get("tunnel"):
             continue
+        # Bridge pavements ARE absorbable (a deck's footways are usually tagged
+        # as their own parallel bridge ways, and left alone each one builds its
+        # own deck + parapets alongside the carriageway's — three walls where
+        # the bridge has two). The level guard below is what makes this safe.
         tagged_walk = p.get("path_kind") == "sidewalk"
         if p["class"] not in _PATH_CLASSES and not tagged_walk:
             continue
@@ -263,6 +285,13 @@ def preprocess(roads):
             continue
         host_ri, side, gap = m
         host = roads[host_ri]
+        # Level guard: only merge a path into a host at the SAME level. In plan
+        # view a footbridge sits right on top of the street it crosses, so
+        # without this a span would be absorbed into the road underneath it and
+        # vanish — and a ground pavement would be absorbed into a deck above it.
+        if (bool(p.get("bridge")) != bool(host.get("bridge"))
+                or _level(p) != _level(host)):
+            continue
         # don't absorb into the median side of a dual (track runs outside)
         if host.get("median_side") == side:
             continue
@@ -272,6 +301,14 @@ def preprocess(roads):
             host.setdefault("sidepaths", []).append(
                 {"side": side, "kind": "cycleway",
                  "width": max(1.5, min(3.5, p["width"]))})
+        elif host.get("bridge"):
+            # A street host needs no annotation: its framed cross-section builds
+            # a pavement anyway, so the absorbed way was pure duplication. A
+            # BRIDGE host has no framed-side branch, so record the walkway or
+            # the deck silently loses it (profile._bridge_extras builds it).
+            host.setdefault("sidepaths", []).append(
+                {"side": side, "kind": "footway",
+                 "width": max(1.5, min(4.0, p["width"]))})
 
     roads2 = [r for i, r in enumerate(roads) if i not in removed]
     info["removed"] = len(removed)
@@ -383,4 +420,32 @@ if __name__ == "__main__":
     r2, info = preprocess(roads)
     assert info["absorbed"] == {2: 1}, "within host edge + 6 m"
     print("test 9 OK (untagged path still uses the generic bound)")
+
+    # 10. a bridge deck's own pavements ARE absorbed, and are recorded as
+    # sidepaths so profile._bridge_extras can build them: a bridge has no
+    # framed-side branch, so an unrecorded walkway would simply vanish.
+    # (Left alone they instead build a second deck + parapets alongside the
+    # carriageway's — the "three walls on a two-walled bridge" defect.)
+    span = [(x * 8.0, 0.0) for x in range(25)]        # 192 m
+    for layer, kind in ((1, "sidewalk"), (0, None)):  # layer often untagged
+        roads = [road(1, span, cls="residential", width=9.0, name="most"),
+                 road(2, [(p[0], 7.0) for p in span], cls="footway",
+                      width=3.0, path_kind=kind),
+                 road(3, [(p[0], -7.0) for p in span], cls="footway",
+                      width=3.0, path_kind=kind)]
+        for r in roads:
+            r["bridge"], r["layer"] = True, layer
+        r2, info = preprocess(roads)
+        assert info["absorbed"] == {2: 1, 3: 1}, (layer, kind, info)
+        sp = r2[0].get("sidepaths") or []
+        assert {s["side"] for s in sp} == {1, -1}, sp
+        assert all(s["kind"] == "footway" and s["width"] == 3.0 for s in sp), sp
+    # ...but a footway at ground level must NEVER merge into the deck above it
+    roads = [road(1, span, cls="residential", width=9.0, name="most"),
+             road(2, [(p[0], 7.0) for p in span], cls="footway", width=3.0,
+                  path_kind="sidewalk")]
+    roads[0]["bridge"], roads[0]["layer"] = True, 1
+    r2, info = preprocess(roads)
+    assert info["absorbed"] == {}, f"cross-level merge must be refused: {info}"
+    print("test 10 OK (deck pavements absorbed as sidepaths; cross-level refused)")
     print("ALL roadmerge self-tests passed")

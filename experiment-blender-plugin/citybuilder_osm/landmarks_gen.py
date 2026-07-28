@@ -132,6 +132,55 @@ def _quad_strip(md, line_a, line_b, mat, uvs=None):
                   mat, uv=(uvs[i] if uvs else None))
 
 
+WING_SPLAY = math.radians(35.0)   # plan flare of a wing wall off the bridge axis
+WING_T = 0.45                     # wing wall thickness (matches the parapet)
+
+
+def _wing_walls(md, plan, half, top_z, uz, ground, n):
+    """Splayed retaining walls at both abutments (approved concept, step 5).
+
+    Without these the masonry stops dead at the end plane and the span reads as
+    floating over the water. Each wing runs from the outer parapet line at the
+    abutment face, flaring outward and away from the deck, its top dropping
+    from parapet height to a low coping on the bank it retains.
+    """
+    for i, outward in ((0, -1.0), (n - 1, 1.0)):
+        (px, py), (tx, ty), _dz = plan[i]
+        t = (tx * outward, ty * outward)          # unit vector pointing OFF the deck
+        nm = (-t[1], t[0])                        # left normal of that direction
+        wing_l = _clamp(half * 1.4, 4.0, 9.0)
+        splay = wing_l * math.tan(WING_SPLAY)
+        for s in (1.0, -1.0):
+            ax, ay = px + nm[0] * s * half, py + nm[1] * s * half
+            bx = ax + t[0] * wing_l + nm[0] * s * splay
+            by = ay + t[1] * wing_l + nm[1] * s * splay
+            gb = float(ground(bx, by))
+            a_top, a_bot = top_z[i], uz[i]
+            b_top, b_bot = gb + 0.35, gb - 1.2
+            # inner face sits WING_T toward the deck from the outer face
+            ix, iy = -nm[0] * s * WING_T, -nm[1] * s * WING_T
+            o_top = [(ax, ay, a_top), (bx, by, b_top)]
+            o_bot = [(ax, ay, a_bot), (bx, by, b_bot)]
+            i_top = [(ax + ix, ay + iy, a_top), (bx + ix, by + iy, b_top)]
+            i_bot = [(ax + ix, ay + iy, a_bot), (bx + ix, by + iy, b_bot)]
+            # walls: a=top,b=bottom faces the +normal side of the wing run, so
+            # the left wing (s=+1) uses that order and the right wing flips it
+            if s > 0:
+                _quad_strip(md, o_top, o_bot, MAT_STONE)   # outer, faces out
+                _quad_strip(md, i_bot, i_top, MAT_STONE)   # inner, faces in
+                _quad_strip(md, i_top, o_top, MAT_STONE)   # coping, faces up
+            else:
+                _quad_strip(md, o_bot, o_top, MAT_STONE)
+                _quad_strip(md, i_top, i_bot, MAT_STONE)
+                _quad_strip(md, o_top, i_top, MAT_STONE)
+            # close the far end of the wing (order gives +wing-direction normal)
+            quad = ([o_bot[1], o_top[1], i_top[1], i_bot[1]] if s > 0
+                    else [i_bot[1], i_top[1], o_top[1], o_bot[1]])
+            b0 = len(md["verts"])
+            md["verts"].extend(quad)
+            _add_face(md, [b0, b0 + 1, b0 + 2, b0 + 3], MAT_STONE)
+
+
 def _box_ring(c, t, n, len_along, len_across):
     """CCW rectangle ring centred at c, oriented by unit tangent t / left normal n."""
     ha, hc = len_along / 2.0, len_across / 2.0
@@ -344,9 +393,13 @@ def build_suspension(centerline, elevs, width, color):
     _quad_strip(md, lb, lt, MAT_STEEL)                 # left wall inner (−n)
     _quad_strip(md, rb, rt, MAT_STEEL)                 # right wall outer (−n)
     _quad_strip(md, rt, rb, MAT_STEEL)                 # right wall inner (+n)
-    for i, flip in ((0, True), (len(pts_d) - 1, False)):  # girder end caps
+    # Girder end caps: close the box BELOW the deck only. Capping up to
+    # GIRDER_TOP would wall the carriageway off at both ends and make the deck
+    # undrivable. The railing above the deck is a zero-thickness double-sided
+    # sheet (lt/lb strips are coincident), so it has no volume needing a cap.
+    for i, flip in ((0, True), (len(pts_d) - 1, False)):
         b0 = len(md["verts"])
-        md["verts"].extend([lb[i], lt[i], rt[i], rb[i]])
+        md["verts"].extend([lb[i], ldk[i], rdk[i], rb[i]])
         idx = [b0, b0 + 1, b0 + 2, b0 + 3]  # forward = +T (end); reversed = −T
         _add_face(md, list(reversed(idx)) if flip else idx, MAT_STEEL)
 
@@ -408,11 +461,15 @@ def build_suspension(centerline, elevs, width, color):
 
 
 # --- stone arch bridge --------------------------------------------------------------
-def build_arch(centerline, elevs, width, color, water_y=-1.2, towers=False):
+def build_arch(centerline, elevs, width, color, water_y=-1.2, towers=False,
+               ground=None):
     """Multi-span stone arch bridge with circular soffits, piers and cutwaters.
 
     water_y: water surface z the piers stand in (our Z-up = spec waterY).
     towers=True adds Charles-style gate towers at 5% / 95% of the span.
+    ground: optional (x, y) -> terrain z. When given, each abutment grows
+    splayed wing walls that retain the bank, so the span lands on the
+    embankment instead of stopping in mid-air over the water.
     Returns MeshData (empty if span < 40 m).
     """
     md = geom.new_meshdata()
@@ -488,11 +545,27 @@ def build_arch(centerline, elevs, width, color, water_y=-1.2, towers=False):
     deck_uvs = [[(0.0, cums[i]), (0.0, cums[i + 1]), (wdt, cums[i + 1]), (wdt, cums[i])]
                 for i in range(len(pts2) - 1)]
     _quad_strip(md, ir_d, il_d, MAT_DECK, uvs=deck_uvs)  # deck top (up)
-    for i, flip in ((0, True), (len(stations) - 1, False)):  # abutment end caps
-        b0 = len(md["verts"])
-        md["verts"].extend([ol_u[i], ol_t[i], or_t[i], or_u[i]])
-        idx = [b0, b0 + 1, b0 + 2, b0 + 3]
-        _add_face(md, list(reversed(idx)) if flip else idx, MAT_STONE)
+    # Abutment end caps. These close the masonry solid, but must NOT span the
+    # carriageway above the deck or the deck is a dead end — you drive into a
+    # 1.05 m stone wall at both bridgeheads. So each end gets three quads: the
+    # full-width masonry below the deck, plus one cap per parapet. The corridor
+    # between the parapet inner faces stays open.
+    # Vertex order (left@lo, left@hi, right@hi, right@lo) yields normal +T;
+    # the start station reverses it to face −T. See _quad_strip's winding rule.
+    ol_d, or_d = line(out_l, deck_z), line(out_r, deck_z)
+    for i, flip in ((0, True), (len(stations) - 1, False)):
+        for a_lo, a_hi, b_hi, b_lo in (
+            (ol_u[i], ol_d[i], or_d[i], or_u[i]),   # below deck, full width
+            (ol_d[i], ol_t[i], il_t[i], il_d[i]),   # left parapet cross-section
+            (ir_d[i], ir_t[i], or_t[i], or_d[i]),   # right parapet cross-section
+        ):
+            b0 = len(md["verts"])
+            md["verts"].extend([a_lo, a_hi, b_hi, b_lo])
+            idx = [b0, b0 + 1, b0 + 2, b0 + 3]
+            _add_face(md, list(reversed(idx)) if flip else idx, MAT_STONE)
+
+    if ground is not None:
+        _wing_walls(md, plan, half, top_z, uz, ground, len(stations))
 
     # -- piers (box, slightly wider than deck) + triangular cutwaters --
     pier_top = max(spring_z, water_y + 0.5)
@@ -692,6 +765,26 @@ if __name__ == "__main__":
             assert t is not None and len(t) == len(md["faces"]), label + " tint"
             assert all(x == 0.0 for x in t), label + " tint=0"
 
+    def check_exitable(md, label, length, deck_z, drive_half, car_h=2.2):
+        """The deck must be DRIVABLE OFF at both ends: nothing may occupy the
+        carriageway corridor above the deck at either abutment.
+
+        Regression guard — both end caps used to be a single full-width quad
+        run up past deck level, walling the span off at both bridgeheads
+        (arch: to parapet top; suspension: to GIRDER_TOP).
+        """
+        for fi, f in enumerate(md["faces"]):
+            fv = [md["verts"][i] for i in f]
+            xs, ys, zs = ([v[k] for v in fv] for k in (0, 1, 2))
+            if not (max(xs) <= 3.0 or min(xs) >= length - 3.0):
+                continue                      # only the two bridgeheads
+            if max(zs) <= deck_z + 0.05 or min(zs) >= deck_z + car_h:
+                continue                      # under the wheels / over the roof
+            assert max(ys) <= -drive_half or min(ys) >= drive_half, (
+                f"{label}: face {fi} ({md['mats'][fi]}) blocks the deck corridor "
+                f"at an abutment: y[{min(ys):.2f},{max(ys):.2f}] "
+                f"z[{min(zs):.2f},{max(zs):.2f}]")
+
     # --- sweep_tube ---
     tube = sweep_tube([(0, 0, 0), (10, 0, 0)], 1.0, segs=6)
     check_mesh(tube, "tube", tint=False)
@@ -722,6 +815,10 @@ if __name__ == "__main__":
     stns = _suspender_stations(300.0)
     assert len(stns) == int(120.0 / 16.0) + 1 == 8
     assert MAT_DECK in sus["mats"] and MAT_STEEL in sus["mats"]
+    # drive_half backs off the deck edge by 0.7 m: the railing sits at ±half and
+    # the hanger tubes (r=0.35) straddle it, so edge hardware is legitimately
+    # there. Anything reaching further in is a wall across the road.
+    check_exitable(sus, "suspension", 300.0, 6.55, 4.0 - 0.7)
     assert build_suspension([(0, 0), (30, 0)], [0, 0], 8.0, None)["faces"] == []
     # sloped deck: no NaN, tower tops follow local deck z
     sus2 = build_suspension([(0.0, 0.0), (150.0, 150.0), (300.0, 300.0)],
@@ -743,6 +840,65 @@ if __name__ == "__main__":
     assert abs(min(azs) - (-1.2)) < 1e-6      # piers/soffit reach water level
     assert abs(max(azs) - (6.55 + 1.05)) < 1e-6  # parapet top
     assert MAT_DECK in arch["mats"] and MAT_STONE in arch["mats"]
+    check_exitable(arch, "arch", 150.0, 6.55, 5.0 - 0.45)  # parapet inner face
+
+    # --- wing walls: the span must land on the bank, not stop in mid-air ---
+    GZ = 4.0                                   # flat bank 4 m above datum
+    wing = build_arch([(0.0, 0.0), (150.0, 0.0)], [6.55, 6.55], 10.0,
+                      "#b8a883", water_y=-1.2, ground=lambda x, y: GZ)
+    check_mesh(wing, "arch wings")
+    check_exitable(wing, "arch wings", 150.0, 6.55, 5.0 - 0.45)
+    assert len(wing["faces"]) == len(arch["faces"]) + 4 * 4, \
+        "expected 4 quads per wing x 2 wings x 2 abutments"
+    # The wings are inserted before the piers, so vertex-order slicing would not
+    # isolate them; identify them geometrically instead — only a wing lies
+    # outside the base arch's own bounding box.
+    # (the base arch's piers/cutwaters are already wider than the deck, so only
+    # the x extent discriminates: nothing but a wing sits off either abutment)
+    a_x0 = min(v[0] for v in arch["verts"])
+    a_x1 = max(v[0] for v in arch["verts"])
+    wing_faces = [(f, m) for f, m in zip(wing["faces"], wing["mats"])
+                  if not all(a_x0 - 1e-6 <= wing["verts"][i][0] <= a_x1 + 1e-6
+                             for i in f)]
+    assert len(wing_faces) == 16, f"expected 16 wing faces, got {len(wing_faces)}"
+    wv = [wing["verts"][i] for f, _m in wing_faces for i in f]
+    w_x0, w_x1 = min(v[0] for v in wv), max(v[0] for v in wv)
+    w_ay = max(abs(v[1]) for v in wv)
+    assert w_ay > 5.0 + 1.0, f"wings do not flare past the deck edge ({w_ay})"
+    assert w_x0 < a_x0 - 1.0 and w_x1 > a_x1 + 1.0, \
+        f"wings do not extend off both abutments (x {w_x0}..{w_x1})"
+    # the coping lands on the bank, and the wing foot is buried below it
+    assert any(abs(v[2] - (GZ + 0.35)) < 1e-6 for v in wv), "no coping at bank"
+    assert any(abs(v[2] - (GZ - 1.2)) < 1e-6 for v in wv), \
+        "wing foot must be buried in the bank"
+    # Each wing is a solid slab, so it must have a coping that faces UP and an
+    # outer/inner pair facing OPPOSITE ways. (Not "every normal points out" —
+    # a slab's inner face legitimately faces the embankment fill.)
+    wings = {}
+    for f, m in wing_faces:
+        assert m == MAT_STONE, m
+        p = [wing["verts"][i] for i in f]
+        u = [p[1][k] - p[0][k] for k in range(3)]
+        v = [p[2][k] - p[0][k] for k in range(3)]
+        n = (u[1] * v[2] - u[2] * v[1],
+             u[2] * v[0] - u[0] * v[2],
+             u[0] * v[1] - u[1] * v[0])
+        assert math.hypot(math.hypot(n[0], n[1]), n[2]) > 1e-6, \
+            "degenerate wing face"
+        cx = sum(q[0] for q in p) / len(p)
+        cy = sum(q[1] for q in p) / len(p)
+        wings.setdefault((cx < 75.0, cy > 0.0), []).append(n)
+    assert len(wings) == 4, f"expected 4 distinct wings, got {len(wings)}"
+    for key, normals in wings.items():
+        assert len(normals) == 4, (key, len(normals))
+        assert any(n[2] > abs(n[0]) and n[2] > abs(n[1]) for n in normals), \
+            f"wing {key} has no up-facing coping"
+        ys = [n[1] for n in normals if abs(n[1]) > 1e-6]
+        assert any(y > 0 for y in ys) and any(y < 0 for y in ys), \
+            f"wing {key} is one-sided (normals all face {ys}) — winding is wrong"
+    print(f"wing walls ok: {len(wing_faces)} faces, flare to y=±{w_ay:.1f}, "
+          f"x {w_x0:.1f}..{w_x1:.1f}")
+
     archt = build_arch([(0.0, 0.0), (150.0, 0.0)], [6.55, 6.55], 10.0,
                        "#b8a883", water_y=-1.2, towers=True)
     check_mesh(archt, "arch towers")

@@ -23,7 +23,12 @@ TEXTURE_SET = {
     "paver":          {"asset": "PavingStones138",  "size_m": 2.0},
     "curb":           {"asset": "Concrete034",      "size_m": 3.0},
     "concrete":       {"asset": "Concrete034",      "size_m": 3.0},
-    "stone":          {"asset": "Concrete034",      "size_m": 3.0},   # tinted in shader
+    # Landmark masonry (arch spandrels, parapets, wing walls, gate towers).
+    # Was Concrete034 tinted tan, which read as featureless render-grey stucco
+    # at driver distance; Bricks100 is coursed ashlar with real mortar joints,
+    # and the shader tint (#c8b795) pulls its mossy cast back toward sandstone.
+    # 2.4 m tile ~ 6 courses, i.e. ~0.4 m blocks.
+    "stone":          {"asset": "Bricks100",        "size_m": 2.4},
     "building_wall":  {"asset": "PaintedPlaster017", "size_m": 3.2},
     "building_brick": {"asset": "Bricks104",        "size_m": 2.8},
     "roof_tile":      {"asset": "RoofingTiles013A", "size_m": 2.0},

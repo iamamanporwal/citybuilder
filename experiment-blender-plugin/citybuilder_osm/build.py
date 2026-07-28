@@ -625,6 +625,14 @@ def build_scene(context, graph, params, progress=None):
     decal_md = geom.new_meshdata()
     do_decals = params.get("do_decals", True)
     n_swept = 0
+    # Landmark spans are detected up front (step 7 builds them) because their
+    # mesh already carries the slab, fascia, parapets and piers. Sweeping those
+    # again here stacks a second set of concrete parapets inside the stone ones.
+    # The crowned carriageway strips ARE still swept — markings ride that crown,
+    # so dropping it would leave the paint floating above a flat landmark deck.
+    landmark_spans = (landmarks_gen.detect(graph["roads"])
+                      if params.get("do_landmarks", True) else [])
+    landmark_road_idxs = {ri for lm in landmark_spans for ri in lm["road_idxs"]}
     for s in segs:
         if s["internal"] or len(s["pts"]) < 2:
             continue
@@ -636,7 +644,9 @@ def build_scene(context, graph, params, progress=None):
         # thread the merge annotations into the SegDesc for the sweep
         s["sidepaths"] = road.get("sidepaths")
         s["median_side"] = road.get("median_side")
-        road_md_i = profile.sweep_road(s, {"framed": framed})
+        is_landmark_span = s["road_idx"] in landmark_road_idxs
+        road_md_i = profile.sweep_road(s, {"framed": framed,
+                                          "bridge_extras": not is_landmark_span})
         geom.merge_meshdata(road_md, road_md_i)
         geom.merge_meshdata(mark_md, profile.markings(s))
         # stop bars + zebras belong on the approach, on the ribbon that knows its
@@ -644,7 +654,8 @@ def build_scene(context, graph, params, progress=None):
         geom.merge_meshdata(mark_md, profile.approach_markings(s, crossings))
         if do_decals:
             geom.merge_meshdata(decal_md, decals.build_decals(s))
-        if s["bridge"]:
+        if s["bridge"] and not is_landmark_span:
+            # landmark spans carry their own piers + cutwaters
             geom.merge_meshdata(road_md, profile.bridge_piers(s, field.sample))
         n_swept += 1
     counts["roads"] = n_swept
@@ -778,7 +789,7 @@ def build_scene(context, graph, params, progress=None):
         seg_by_road = {}
         for s in segs:
             seg_by_road.setdefault(s["road_idx"], s)
-        for lm in landmarks_gen.detect(graph["roads"]):
+        for lm in landmark_spans:            # detected before the road sweep
             pts, elevs = [], []
             for ri in lm["road_idxs"]:
                 s = seg_by_road.get(ri)
@@ -795,7 +806,8 @@ def build_scene(context, graph, params, progress=None):
                 else:
                     md = landmarks_gen.build_arch(pts, elevs, width, lm.get("color"),
                                                   water_y=WATER_SURFACE_Z,
-                                                  towers=lm.get("towers", False))
+                                                  towers=lm.get("towers", False),
+                                                  ground=field.sample)
             except Exception:
                 continue
             if md and md["faces"]:
