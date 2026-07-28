@@ -17,6 +17,7 @@ Self-test (needs Blender's bpy):
     blender --background --factory-startup --python citybuilder_osm/matlib.py
 """
 import math
+import os
 
 import bpy
 
@@ -826,6 +827,95 @@ def _build_lamp_head(mat):
     _set(bsdf, "Emission Strength", 3.0)
 
 
+_POSTER_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                           "assets", "posters")
+
+
+def _poster(filename):
+    """Printed advertisement artwork shipped with the add-on.
+
+    Real poster art beats a procedural rectangle here: an advert is legible
+    graphic design, which noise cannot fake. Falls back to a plain panel if the
+    file is missing so a trimmed install still builds.
+    """
+    def build(mat):
+        path = os.path.join(_POSTER_DIR, filename)
+        nt, bsdf = _reset(mat, "#8c8378", 0.80)
+        if not os.path.exists(path):
+            return
+        img = bpy.data.images.get(filename)
+        if img is None:
+            try:
+                img = bpy.data.images.load(path, check_existing=True)
+            except Exception:
+                return
+        tex = nt.nodes.new("ShaderNodeTexImage")
+        tex.image = img
+        tex.location = (-520, 0)
+        tex.extension = "EXTEND"
+        nt.links.new(tex.outputs["Color"], bsdf.inputs["Base Color"])
+    return build
+
+
+def _awning(hex_a, hex_b, stripe_m=0.28):
+    """Striped awning canvas. Stripes come from UV metres, so they stay the same
+    physical width whatever the shop's frontage is — a single flat colour made
+    every canopy on a street look like the same canopy."""
+    def build(mat):
+        nt, bsdf = _reset(mat, hex_a, 0.88)
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        tc.location = (-1100, 0)
+        sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+        sep.location = (-920, 0)
+        # Object coords are metres for the merged city objects, so stripe width
+        # is physical and independent of the awning's size.
+        nt.links.new(tc.outputs["Object"], sep.inputs["Vector"])
+        div = _math(nt, "DIVIDE", sep.outputs["X"], stripe_m, (-740, 0))
+        frac = _math(nt, "FRACT", div.outputs[0], None, (-580, 0))
+        step = _math(nt, "GREATER_THAN", frac.outputs[0], 0.5, (-420, 0))
+        mx = _mix(nt, "RGBA", "MIX", (-240, 0))
+        mx.label = "awning stripes"
+        nt.links.new(step.outputs[0], _in(mx, "Factor_Float"))
+        _in(mx, "A_Color").default_value = _hex_rgba(hex_a)
+        _in(mx, "B_Color").default_value = _hex_rgba(hex_b)
+        nt.links.new(_outp(mx, "Result_Color"), bsdf.inputs["Base Color"])
+    return build
+
+
+def _build_neon(mat):
+    """Neon tube: strongly emissive so it reads as a light source, not paint."""
+    nt, bsdf = _reset(mat, "#ff5bb0", 0.30)
+    _set(bsdf, ("Emission Color", "Emission"), _hex_rgba("#ff77c0"))
+    _set(bsdf, "Emission Strength", 12.0)
+
+
+def _build_shop_light(mat):
+    """Lit back wall of the shop cavity, seen THROUGH the glazing.
+
+    Now that the cavity is a real box with a transparent pane at its mouth,
+    this surface is visible, so the interior can glow from behind the glass
+    instead of the pane having to fake it.
+    """
+    # Deliberately DIM and dark-warm. At 1.8-4.0 W over a near-white base the
+    # interiors blew out to flat cream billboards and the cavity's depth, side
+    # returns and shelves all disappeared — measured in the bench render. A shop
+    # interior should be darker than the sunlit facade, with the glow reading as
+    # light *inside* rather than a lightbox.
+    nt, bsdf = _reset(mat, "#4a3620", 0.88)
+    tc = nt.nodes.new("ShaderNodeTexCoord")
+    tc.location = (-980, 0)
+    n = _noise(nt, tc.outputs["Object"], 0.9, 3.0, (-780, 0))
+    ramp = _ramp(nt, [(0.0, _hex_rgba("#33240f")), (1.0, _hex_rgba("#8a5f2c"))],
+                 (-560, 0))
+    nt.links.new(n.outputs["Fac"], ramp.inputs["Fac"])
+    nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
+    _set(bsdf, ("Emission Color", "Emission"), _hex_rgba("#ffcb8a"))
+    span = _math(nt, "MULTIPLY", n.outputs["Fac"], 0.7, (-560, -220))
+    strength = _math(nt, "ADD", span.outputs[0], 0.45, (-380, -220))
+    strength.label = "interior glow 0.45..1.15"
+    nt.links.new(strength.outputs[0], bsdf.inputs["Emission Strength"])
+
+
 def _build_shop_glass(mat):
     """Shopfront glazing with the warm interior glowing through it.
 
@@ -847,22 +937,32 @@ def _build_shop_glass(mat):
     # daylight and the street reads as shuttered (measured — the first two
     # renders both came back with black holes). Warm base + stronger emission
     # holds up under midday sun AND glows properly at golden hour/dusk.
-    nt, bsdf = _reset(mat, "#6d4a26", 0.12, metal=0.0)
+    # Now that the cavity behind is a real lit volume, the pane's own glow is
+    # only a FALLBACK for engines where alpha blending misbehaves — keep it low
+    # or it adds to the interior and washes the whole shopfront out.
+    nt, bsdf = _reset(mat, "#2b3138", 0.10, metal=0.0)
     _set(bsdf, ("Specular IOR Level", "Specular"), 0.55)
     tc = nt.nodes.new("ShaderNodeTexCoord")
     tc.location = (-1000, -240)
     n = _noise(nt, tc.outputs["Object"], 0.22, 2.0, (-800, -240))
-    span = _math(nt, "MULTIPLY", n.outputs["Fac"], 2.6, (-580, -240))
-    strength = _math(nt, "ADD", span.outputs[0], 1.6, (-400, -240))
-    strength.label = "shop interior brightness 1.6..4.2"
-    ramp = _ramp(nt, [(0.0, _hex_rgba("#ffb765")), (1.0, _hex_rgba("#ffeec4"))],
-                 (-580, -40))
-    nt.links.new(n.outputs["Fac"], ramp.inputs["Fac"])
-    nt.links.new(ramp.outputs["Color"], bsdf.inputs["Base Color"])
-    em = _set(bsdf, ("Emission Color", "Emission"), _hex_rgba(_GLOW_HEX))
-    if em is not None:
-        nt.links.new(ramp.outputs["Color"], em)
+    span = _math(nt, "MULTIPLY", n.outputs["Fac"], 0.35, (-580, -240))
+    strength = _math(nt, "ADD", span.outputs[0], 0.20, (-400, -240))
+    strength.label = "glass fallback glow 0.20..0.55"
+    _set(bsdf, ("Emission Color", "Emission"), _hex_rgba(_GLOW_HEX))
     nt.links.new(strength.outputs[0], bsdf.inputs["Emission Strength"])
+    # Semi-transparent so the lit cavity behind actually shows through. The pane
+    # KEEPS its own warm emission as a hedge: if alpha blending misbehaves in a
+    # given engine/viewport the glass still reads warm rather than as a black
+    # hole, which is the failure this whole feature already hit twice.
+    _set(bsdf, "Alpha", 0.42)
+    for attr, value in (("blend_method", "BLEND"),          # EEVEE Legacy
+                        ("surface_render_method", "BLENDED"),  # EEVEE Next
+                        ("shadow_method", "NONE")):
+        try:
+            setattr(mat, attr, value)
+        except (AttributeError, TypeError):
+            pass    # property absent on this Blender version — not fatal
+    mat.use_backface_culling = False
 
 
 def _build_curtain(mat):
@@ -1273,7 +1373,18 @@ MATERIALS = {
     "shop_frame":     ("Shop frame",      _plain("#3f4a3c", 0.72)),
     "shop_pier":      ("Shop pilaster",   _mottled("#c9c2b4", 0.86, var=0.05, scale=0.4, detail=3)),
     "signboard":      ("Shop signboard",  _mottled("#5a4632", 0.66, var=0.10, scale=0.5, detail=3)),
-    "awning":         ("Shop awning",     _mottled("#8e3b34", 0.88, var=0.08, scale=0.6, detail=3)),
+    "shop_light":     ("Shop interior",   _build_shop_light),
+    "neon":           ("Neon tube",       _build_neon),
+    # awning fabrics: a library, so neighbouring shops differ
+    "awning":         ("Awning canvas",   _mottled("#c9bda4", 0.88, var=0.06, scale=0.6, detail=3)),
+    "awning_red":     ("Awning red",      _awning("#a5342b", "#f0e6d2")),
+    "awning_green":   ("Awning green",    _awning("#2f6042", "#f0e6d2")),
+    "awning_ochre":   ("Awning ochre",    _awning("#b8862f", "#3c3a36")),
+    # printed advertisement artwork (generated, shipped in assets/posters)
+    "poster_a":       ("Poster coffee",   _poster("poster_a.jpg")),
+    "poster_b":       ("Poster theatre",  _poster("poster_b.jpg")),
+    "poster_c":       ("Poster brewery",  _poster("poster_c.jpg")),
+    "poster_d":       ("Poster fashion",  _poster("poster_d.jpg")),
 }
 
 
@@ -1359,7 +1470,14 @@ if __name__ == "__main__":
     EXTRA_KEYS = {"lamp_head", "sign_red", "sign_white", "landmark_steel",
                   "grass_card", "leaf_card",
                   # v0.9 road decals
-                  "road_patch", "tar_seam", "manhole", "tyre_scuff"}
+                  "road_patch", "tar_seam", "manhole", "tyre_scuff",
+                  # shopfronts: cavity shell, glazing, lit interior and signage
+                  "shop_glass", "shop_light", "shop_frame", "shop_pier",
+                  "signboard", "neon",
+                  # awning fabrics and poster artwork are libraries picked per
+                  # shop by hash, so every variant must be declared here
+                  "awning", "awning_red", "awning_green", "awning_ochre",
+                  "poster_a", "poster_b", "poster_c", "poster_d"}
     assert set(MATERIALS) == SPEC_KEYS | EXTRA_KEYS, sorted(set(MATERIALS) ^ (SPEC_KEYS | EXTRA_KEYS))
 
     def principled(m):

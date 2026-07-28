@@ -7,6 +7,7 @@ import json
 import math
 
 import bpy
+import mathutils
 
 import os
 
@@ -106,6 +107,92 @@ def ensure_collections(context):
 
 
 # ---- MeshData → bpy ----------------------------------------------------------
+
+SIGN_CAP = 380          # most lettered signs to emit, widest frontages first
+
+
+def _shop_lettering(units, buildings, base_of, coll):
+    """Real shop NAMES from OSM, as 3D lettering on the widest fascias.
+
+    Bounded on purpose: every named unit would be ~1380 font-curve conversions
+    per build, and a 4 m fascia cannot hold 20 characters legibly anyway. Widest
+    frontages win, which are also the ones a player reads. Returns the count.
+    """
+    cands = []
+    for u in units:
+        body = shopfronts.sign_text(u.get("name"))
+        if not body:
+            continue
+        w = u["t1"] - u["t0"]
+        if w < shopfronts.SIGN_MIN_W:
+            continue
+        cands.append((w, body, u))
+    # widest first, then a stable tiebreak so rebuilds are identical
+    cands.sort(key=lambda c: (-c[0], c[1], c[2]["bld"], c[2]["edge"], c[2]["t0"]))
+    cands = cands[:SIGN_CAP]
+    if not cands:
+        return 0
+
+    merged = geom.new_meshdata()
+    merged["uvs"] = []
+    scene_coll = bpy.context.collection
+    dg = bpy.context.evaluated_depsgraph_get()
+    made = 0
+    for w, body, u in cands:
+        an = shopfronts.sign_anchor(u, buildings, base_of(u["bld"]))
+        if an is None:
+            continue
+        cu = bpy.data.curves.new("cb_sign", "FONT")
+        cu.body = body
+        cu.size = an["cap"]
+        cu.align_x = "CENTER"
+        cu.align_y = "CENTER"
+        # Flat lettering at the coarsest curve resolution. Extruded text at the
+        # default resolution measured 2850 faces PER SIGN — about a million for a
+        # city — and none of that depth is visible on a painted fascia anyway.
+        cu.extrude = 0.0
+        cu.resolution_u = 1
+        cu.offset = 0.0
+        ob = bpy.data.objects.new("cb_sign", cu)
+        scene_coll.objects.link(ob)
+        try:
+            # place it on the fascia: +X along the frontage, +Z up, facing out
+            t, n = an["t"], an["n"]
+            ob.matrix_world = mathutils.Matrix((
+                (t[0], 0.0, n[0], an["pos"][0]),
+                (t[1], 0.0, n[1], an["pos"][1]),
+                (0.0, 1.0, 0.0, an["pos"][2]),
+                (0.0, 0.0, 0.0, 1.0)))
+            dg.update()
+            me = bpy.data.meshes.new_from_object(ob.evaluated_get(dg))
+        except Exception:
+            bpy.data.objects.remove(ob, do_unlink=True)
+            continue
+        if me is None or not me.polygons:
+            bpy.data.objects.remove(ob, do_unlink=True)
+            if me is not None:
+                bpy.data.meshes.remove(me)
+            continue
+        # squeeze over-wide lettering to fit inside the fascia
+        xs = [v.co.x for v in me.vertices]
+        avail = w - 0.5
+        sx = min(1.0, avail / max(1e-6, max(xs) - min(xs)))
+        base = len(merged["verts"])
+        mw = ob.matrix_world
+        for v in me.vertices:
+            p = mw @ mathutils.Vector((v.co.x * sx, v.co.y, v.co.z))
+            merged["verts"].append((p.x, p.y, p.z))
+        for poly in me.polygons:
+            merged["faces"].append([base + i for i in poly.vertices])
+            merged["mats"].append("sign_white")
+            merged["uvs"].append(None)
+        bpy.data.objects.remove(ob, do_unlink=True)
+        bpy.data.meshes.remove(me)
+        made += 1
+    if merged["faces"]:
+        meshdata_to_object("Shop Signs", merged, coll)
+    return made
+
 
 def meshdata_to_object(name, md, coll):
     """Realise a MeshData dict as a mesh object with material slots, UVs, attrs."""
@@ -872,11 +959,16 @@ def build_scene(context, graph, params, progress=None):
                     cx = sum(p[0] for p in ring) / len(ring)
                     cy = sum(p[1] for p in ring) / len(ring)
                     base_of[bi] = field.sample(cx, cy)
-            smd = shopfronts.build_units(units, inset,
-                                         lambda bi: base_of.get(bi, 0.0))
+            base_fn = lambda bi: base_of.get(bi, 0.0)   # noqa: E731
+            smd = shopfronts.build_units(units, inset, base_fn)
             if smd["faces"]:
                 meshdata_to_object("Shopfronts", smd, subs["Buildings"])
                 counts["shops"] = len(units)
+            pmd = shopfronts.build_props(units, inset, base_fn)
+            if pmd["faces"]:
+                meshdata_to_object("Shop Clutter", pmd, subs["Props"])
+            counts["shop_signs"] = _shop_lettering(units, inset, base_fn,
+                                                   subs["Buildings"])
 
     # 8. props + trees (instanced)
     tick(92, "props")

@@ -36,13 +36,20 @@ SILL_H = 0.35               # stall riser below the glazing
 GLASS_H_MAX = 2.35          # glazing height cap
 FASCIA_H = 0.62             # signboard band above the glazing
 FASCIA_PROJ = 0.10
-# The shopfront is APPLIED TO the facade, standing slightly proud of it — it is
-# NOT recessed into it. Nothing cuts an opening in the building wall (walls come
-# from roofs.build_building as solid faces), so a recessed pane is completely
-# hidden behind the wall: the first renders showed pilasters, fascias and
-# awnings but no glazing at all, because only outward-projecting parts survived.
-PANE_PROJ = 0.03            # glazing stands this far out from the wall plane
-FRAME_PROJ = 0.10           # surround (jambs/head/sill) projects a little more
+# The shop CAVITY is built as a box standing proud of the facade, not cut into
+# it: nothing opens the building wall (walls come from roofs.build_building as
+# solid faces), so anything recessed behind the wall plane is simply invisible.
+# Projecting the glazing forward instead gives a real, visible cavity of
+# CAVITY_D depth — you look through the glass at a lit back wall with shelves,
+# which is what makes a unit read as a shop rather than a painted panel.
+CAVITY_D = 0.62             # glass plane stands this far out; cavity is this deep
+MULLION_W = 0.09            # glazing bar width
+MULLION_EVERY = 1.7         # a vertical bar roughly every N metres of frontage
+TRANSOM_H = 0.10            # horizontal glazing bar near the top of the pane
+BACK_OFF = 0.03             # lit back wall sits just off the wall plane
+FRAME_PROJ = 0.10           # jamb/head surround projects past the glass
+SHELF_N = 2                 # shelves of goods inside the cavity
+SHELF_T = 0.07
 
 # --- attached signage ----------------------------------------------------------
 BLADE_EVERY = 3             # 1 in N units gets a projecting blade sign
@@ -65,11 +72,18 @@ FALLBACK_BLIND_R = 150.0    # "no POI data around here" radius
 FALLBACK_EVERY = 2          # fallback fills every Nth bay only
 EDGE_MIN_L = 3.4            # ignore facade edges shorter than one unit
 
+NEON_EVERY = 5              # 1 in N units gets a neon tube under the fascia
+NEON_H = 0.09
+
 MAT_GLASS = "shop_glass"
-# (no separate interior material: the glazing pane carries its own warm
-#  emission, because an opaque pane hides anything placed behind it)
+MAT_LIGHT = "shop_light"     # emissive back wall of the cavity, seen through glass
 MAT_BOARD = "signboard"
-MAT_AWNING = "awning"
+# Awning fabrics + poster artwork are LIBRARIES, picked per shop by hash: the
+# point of the variety is that neighbouring units differ, which one material
+# cannot give however good it is.
+MAT_AWNINGS = ("awning", "awning_red", "awning_green", "awning_ochre")
+MAT_POSTERS = ("poster_a", "poster_b", "poster_c", "poster_d")
+MAT_NEON = "neon"
 MAT_FRAME = "shop_frame"
 MAT_PIER = "shop_pier"       # painted plaster pilaster between units
 
@@ -350,7 +364,7 @@ def build_units(units, buildings, base_z_of, opts=None):
     base_z_of(bld_index) -> ground z for that building (terrain sample), so a
     shopfront sits on the same base the walls do.
     """
-    o = {"awnings": True, "blades": True, "panels": True}
+    o = {"awnings": True, "blades": True, "panels": True, "neon": True}
     if opts:
         o.update(opts)
     md = geom.new_meshdata()
@@ -382,11 +396,14 @@ def build_units(units, buildings, base_z_of, opts=None):
         z_fascia1 = z_head + FASCIA_H
         inner_w = max(1.0, w - PIER_W)
 
-        # --- pilasters at both unit edges (projecting)
+        # --- pilasters at both unit edges. They must project PAST the cavity
+        # mouth or they end up buried inside it and the units stop reading as
+        # separate shops.
         for s in (-1.0, 1.0):
             px = cx + t[0] * s * (w / 2.0 - PIER_W / 2.0)
             py = cy + t[1] * s * (w / 2.0 - PIER_W / 2.0)
-            _box(md, px, py, z0, z_fascia1, t, nrm, PIER_W, PIER_PROJ, MAT_PIER)
+            _box(md, px, py, z0, z_fascia1, t, nrm, PIER_W,
+                 CAVITY_D + PIER_PROJ, MAT_PIER)
 
         # --- recessed glazing + reveals + warm interior
         def wp(off, along, z):     # wall point: offset out, along tangent
@@ -394,64 +411,277 @@ def build_units(units, buildings, base_z_of, opts=None):
                     cy + t[1] * along + nrm[1] * off, z)
 
         hw = inner_w / 2.0
-        # Glazing: a SINGLE pane carrying the warm interior in its own emission
-        # (see matlib._build_shop_glass), standing PROUD of the wall so the
-        # facade cannot occlude it.
-        _quad(md, wp(PANE_PROJ, -hw, z_sill), wp(PANE_PROJ, hw, z_sill),
-              wp(PANE_PROJ, hw, z_head), wp(PANE_PROJ, -hw, z_head), MAT_GLASS)
-        # surround: head, sill and two jambs as a shallow projecting frame, so
-        # the shopfront still has relief without needing a hole in the wall
-        fr_h = 0.16
-        _box(md, cx, cy, z_head, z_head + fr_h, t, nrm, inner_w + 0.1,
-             FRAME_PROJ, MAT_FRAME)
-        _box(md, cx, cy, z_sill - fr_h, z_sill, t, nrm, inner_w + 0.1,
-             FRAME_PROJ, MAT_FRAME)
+        # --- the cavity: a box projecting CAVITY_D, so you look THROUGH the
+        # glass into a lit interior. Faces point inward (toward the shopper) for
+        # the returns, because the cavity is viewed from outside.
+        back, front = BACK_OFF, CAVITY_D
+        # lit back wall
+        _quad(md, wp(back, -hw, z_sill), wp(back, hw, z_sill),
+              wp(back, hw, z_head), wp(back, -hw, z_head), MAT_LIGHT)
+        # ceiling + floor of the cavity
+        _quad(md, wp(back, -hw, z_head), wp(back, hw, z_head),
+              wp(front, hw, z_head), wp(front, -hw, z_head), MAT_FRAME)
+        _quad(md, wp(front, -hw, z_sill), wp(front, hw, z_sill),
+              wp(back, hw, z_sill), wp(back, -hw, z_sill), MAT_FRAME)
+        # side returns
         for s in (-1.0, 1.0):
-            jx = cx + t[0] * s * (hw + 0.05)
-            jy = cy + t[1] * s * (hw + 0.05)
-            _box(md, jx, jy, z_sill, z_head, t, nrm, 0.10, FRAME_PROJ, MAT_FRAME)
-        # stall riser below the glazing, down to the pavement
-        _quad(md, wp(PANE_PROJ, -hw, z0), wp(PANE_PROJ, hw, z0),
-              wp(PANE_PROJ, hw, z_sill), wp(PANE_PROJ, -hw, z_sill), MAT_FRAME)
+            _quad(md, wp(back, s * hw, z_sill), wp(front, s * hw, z_sill),
+                  wp(front, s * hw, z_head), wp(back, s * hw, z_head), MAT_FRAME)
+        # Shelves of goods. Timber, not the frame colour: against a warm interior
+        # the shelves have to CONTRAST or they vanish into the glow and the
+        # cavity reads as an empty lightbox.
+        for k in range(SHELF_N):
+            f = (k + 1.0) / (SHELF_N + 1.0)
+            zs = z_sill + (z_head - z_sill) * f
+            _box(md, cx + nrm[0] * (back + 0.10), cy + nrm[1] * (back + 0.10),
+                 zs, zs + SHELF_T, t, nrm, inner_w - 0.12, 0.26, MAT_WOOD)
+        # --- glazing at the FRONT of the cavity (transparent, see matlib)
+        _quad(md, wp(front, -hw, z_sill), wp(front, hw, z_sill),
+              wp(front, hw, z_head), wp(front, -hw, z_head), MAT_GLASS)
+        # Glazing bars. Without them one big empty pane reads as a flat panel
+        # however good the interior is — the mullion/transom grid is what says
+        # "shop window" at a glance, and it costs a handful of faces.
+        n_mull = max(0, int(inner_w / MULLION_EVERY) - 1)
+        for k in range(n_mull):
+            mx_ = -hw + inner_w * (k + 1.0) / (n_mull + 1.0)
+            _box(md, cx + t[0] * mx_, cy + t[1] * mx_, z_sill, z_head,
+                 t, nrm, MULLION_W, 0.07, MAT_FRAME, out0=front - 0.035)
+        z_tr = z_head - max(0.34, (z_head - z_sill) * 0.22)
+        _box(md, cx, cy, z_tr, z_tr + TRANSOM_H, t, nrm, inner_w,
+             0.07, MAT_FRAME, out0=front - 0.035)
+        # --- surround: head + jambs framing the cavity mouth
+        _box(md, cx, cy, z_head, z_head + 0.16, t, nrm, inner_w + 0.12,
+             front + FRAME_PROJ, MAT_FRAME)
+        for s in (-1.0, 1.0):
+            jx = cx + t[0] * s * (hw + 0.06)
+            jy = cy + t[1] * s * (hw + 0.06)
+            _box(md, jx, jy, z_sill, z_head + 0.16, t, nrm, 0.12,
+                 front + FRAME_PROJ, MAT_FRAME)
+        # --- stall riser: the solid base the cavity sits on
+        _box(md, cx, cy, z0, z_sill, t, nrm, inner_w + 0.12,
+             front + 0.04, MAT_PIER)
 
-        # --- signboard fascia across the full unit
-        _box(md, cx, cy, z_head, z_fascia1, t, nrm, w, FASCIA_PROJ, MAT_BOARD)
+        # --- signboard fascia across the full unit, forward of the cavity mouth
+        # so it reads as the sign board above the shop, not a band behind it
+        _box(md, cx, cy, z_head + 0.16, z_fascia1, t, nrm, w,
+             CAVITY_D + FASCIA_PROJ, MAT_BOARD)
 
         # --- attached extras, deterministic per unit so rebuilds match
         seed = (u["bld"] * 131 + u["edge"] * 17 + u_i) & 0xFFFFFF
         r = geom.hash01(seed)
+        r2 = geom.hash01(seed ^ 0x5A5A5A)
         if o["awnings"] and u_i % AWNING_EVERY == 0 and u["family"] in ("food", "retail"):
-            zt = z_head + 0.06
-            zb = zt - AWNING_DROP
-            _quad(md, wp(0.0, -hw, zt), wp(0.0, hw, zt),
-                  wp(AWNING_PROJ, hw, zb), wp(AWNING_PROJ, -hw, zb), MAT_AWNING)
+            # Awnings start at the cavity mouth and reach over the pavement, and
+            # each picks a different fabric from MAT_AWNINGS with its own depth
+            # and drop, so a run of shops is not one repeated canopy.
+            fabric = MAT_AWNINGS[int(r * len(MAT_AWNINGS)) % len(MAT_AWNINGS)]
+            proj = CAVITY_D + AWNING_PROJ * (0.75 + 0.5 * r2)
+            zt = z_head + 0.10
+            zb = zt - AWNING_DROP * (0.8 + 0.4 * r)
+            a0 = CAVITY_D
+            _quad(md, wp(a0, -hw, zt), wp(a0, hw, zt),
+                  wp(proj, hw, zb), wp(proj, -hw, zb), fabric)
             for s in (-1.0, 1.0):   # side gussets
                 bq = len(md["verts"])
-                md["verts"].extend([wp(0.0, s * hw, zt), wp(AWNING_PROJ, s * hw, zb),
-                                    wp(0.0, s * hw, zb)])
+                md["verts"].extend([wp(a0, s * hw, zt), wp(proj, s * hw, zb),
+                                    wp(a0, s * hw, zb)])
                 md["faces"].append([bq, bq + 1, bq + 2])
-                md["mats"].append(MAT_AWNING)
+                md["mats"].append(fabric)
                 if md.get("uvs") is not None:
                     md["uvs"].append(None)
         if o["blades"] and u_i % BLADE_EVERY == 1:
             zb = z0 + BLADE_Z + r * 0.25
-            # bracket arm then the blade itself, hanging perpendicular to the wall
+            arm = CAVITY_D + BLADE_ARM
             _box(md, cx, cy, zb + BLADE_H - 0.06, zb + BLADE_H,
-                 t, nrm, 0.06, BLADE_ARM + BLADE_W, MAT_FRAME)
-            _box(md, cx + nrm[0] * (BLADE_ARM + BLADE_W / 2.0),
-                 cy + nrm[1] * (BLADE_ARM + BLADE_W / 2.0),
+                 t, nrm, 0.06, arm + BLADE_W, MAT_FRAME)
+            _box(md, cx + nrm[0] * (arm + BLADE_W / 2.0),
+                 cy + nrm[1] * (arm + BLADE_W / 2.0),
                  zb, zb + BLADE_H, nrm, t, BLADE_W, BLADE_T, MAT_BOARD,
                  out0=-BLADE_T / 2.0)
         if o["panels"] and u_i % PANEL_EVERY == 2:
+            # advertisement poster flat on the bare wall ABOVE the shopfront, so
+            # it stays on the wall plane rather than out at the cavity mouth
             pz = z_fascia1 + 0.35
             off = (r - 0.5) * max(0.0, w - PANEL_W - 0.4)
+            poster = MAT_POSTERS[int(r2 * len(MAT_POSTERS)) % len(MAT_POSTERS)]
             _box(md, cx + t[0] * off, cy + t[1] * off, pz, pz + PANEL_H,
-                 t, nrm, PANEL_W, PANEL_T, MAT_BOARD)
+                 t, nrm, PANEL_W, PANEL_H * 0.0 + PANEL_T, poster)
+        if o["neon"] and u_i % NEON_EVERY == 3:
+            # neon tube under the fascia: a single emissive bar reads as a lit
+            # sign at any distance and costs 6 faces
+            nz = z_head + 0.20
+            _box(md, cx, cy, nz, nz + NEON_H, t, nrm, w * 0.72,
+                 CAVITY_D + FASCIA_PROJ + 0.05, MAT_NEON,
+                 out0=CAVITY_D + FASCIA_PROJ)
+    return md
+
+
+SIGN_MIN_W = 4.4            # fascias narrower than this get no lettering
+SIGN_MAX_CHARS = 22
+# Blender's default font covers Latin + Latin Extended-A, which is what Czech
+# diacritics need (á í é ů ř č ž š ě). Anything above that — notably the ❤ that
+# appears in a few OSM names — has no glyph and renders as a blank box, so it is
+# dropped rather than shown.
+SIGN_MAX_CODEPOINT = 0x24F
+
+
+def sign_text(name):
+    """OSM name -> a string safe to set as font-curve body, or '' to skip."""
+    if not name:
+        return ""
+    kept = "".join(c for c in name.strip()
+                   if c == " " or (ord(c) <= SIGN_MAX_CODEPOINT and c.isprintable()))
+    kept = " ".join(kept.split())          # collapse whitespace
+    if len(kept) < 2 or len(kept) > SIGN_MAX_CHARS:
+        return ""
+    return kept
+
+
+def sign_anchor(unit, buildings, base_z):
+    """Where a unit's lettering goes: (centre xyz, tangent, normal, cap height).
+
+    Lives here so build.py never has to re-derive the fascia geometry — if the
+    fascia moves, the text moves with it.
+    """
+    a, b, nrm = unit["a"], unit["b"], unit["nrm"]
+    L = math.hypot(b[0] - a[0], b[1] - a[1])
+    if L < 1e-6:
+        return None
+    t = ((b[0] - a[0]) / L, (b[1] - a[1]) / L)
+    w = unit["t1"] - unit["t0"]
+    bi = unit["bld"]
+    bh = float((buildings[bi] if 0 <= bi < len(buildings) else {}).get("height") or 9.0)
+    gh = min(GROUND_H_MAX, max(2.6, bh * GROUND_H_FRAC))
+    glass_h = min(GLASS_H_MAX, gh - FASCIA_H - SILL_H - 0.15)
+    if glass_h < 1.1:
+        return None
+    z_head = base_z + SILL_H + glass_h
+    z_lo, z_hi = z_head + 0.16, z_head + 0.16 + FASCIA_H
+    out = CAVITY_D + FASCIA_PROJ + 0.012      # just off the signboard face
+    tc = (unit["t0"] + unit["t1"]) / 2.0
+    pos = (a[0] + t[0] * tc + nrm[0] * out,
+           a[1] + t[1] * tc + nrm[1] * out,
+           (z_lo + z_hi) / 2.0)
+    return {"pos": pos, "t": t, "n": nrm, "cap": FASCIA_H * 0.52, "width": w}
+
+
+# ============================================================================
+# Pavement clutter
+# ============================================================================
+
+PROP_EVERY = 2              # 1 in N units gets clutter outside it
+PROP_OUT_MIN = 0.55         # stand-off from the cavity mouth (m)
+PROP_OUT_MAX = 1.30
+MAT_WOOD = "wood"
+MAT_LEAF = "leaves"
+MAT_METAL = "metal_dark"
+
+
+def _yaw(t, nrm, ang):
+    """Rotate a unit's (tangent, outward normal) frame by ang radians, so a prop
+    can sit at any angle instead of every crate lining up with the wall."""
+    c, s = math.cos(ang), math.sin(ang)
+    return ((t[0] * c - nrm[0] * s, t[1] * c - nrm[1] * s),
+            (t[0] * s + nrm[0] * c, t[1] * s + nrm[1] * c))
+
+
+def _a_board(md, x, y, z, t, nrm, r):
+    """A-frame chalkboard: two leaning panels."""
+    h, wd = 0.85 + 0.15 * r, 0.62
+    for s in (-1.0, 1.0):
+        lean = 0.17 * s
+        b = len(md["verts"])
+        md["verts"].extend([
+            (x + t[0] * -wd / 2 + nrm[0] * lean, y + t[1] * -wd / 2 + nrm[1] * lean, z),
+            (x + t[0] * wd / 2 + nrm[0] * lean, y + t[1] * wd / 2 + nrm[1] * lean, z),
+            (x + t[0] * wd / 2, y + t[1] * wd / 2, z + h),
+            (x + t[0] * -wd / 2, y + t[1] * -wd / 2, z + h)])
+        md["faces"].append([b, b + 1, b + 2, b + 3])
+        md["mats"].append(MAT_BOARD)
+        if md.get("uvs") is not None:
+            md["uvs"].append(None)
+
+
+def _crate(md, x, y, z, t, nrm, r):
+    sz = 0.40 + 0.18 * r
+    _box(md, x, y, z, z + sz * 0.8, t, nrm, sz, sz, MAT_WOOD, out0=-sz / 2)
+
+
+def _planter(md, x, y, z, t, nrm, r):
+    sz = 0.42 + 0.14 * r
+    _box(md, x, y, z, z + 0.42, t, nrm, sz, sz, MAT_PIER, out0=-sz / 2)
+    _box(md, x, y, z + 0.42, z + 0.42 + 0.34 + 0.2 * r, t, nrm,
+         sz * 0.85, sz * 0.85, MAT_LEAF, out0=-sz * 0.85 / 2)
+
+
+def _cafe_table(md, x, y, z, t, nrm, r):
+    _box(md, x, y, z, z + 0.72, t, nrm, 0.09, 0.09, MAT_METAL, out0=-0.045)
+    _box(md, x, y, z + 0.72, z + 0.76, t, nrm, 0.68, 0.68, MAT_METAL, out0=-0.34)
+    for s in (-1.0, 1.0):     # two chairs, offset to the sides
+        ox, oy = t[0] * s * 0.62, t[1] * s * 0.62
+        _box(md, x + ox, y + oy, z, z + 0.45, t, nrm, 0.40, 0.40,
+             MAT_METAL, out0=-0.20)
+
+
+_PROP_KINDS = (_a_board, _crate, _planter, _cafe_table)
+
+
+def build_props(units, buildings, base_z_of, opts=None):
+    """Pavement clutter outside the shops.
+
+    Kind, position along the frontage, stand-off and YAW are all drawn from the
+    unit's hash — the point is that no two shopfronts get the same arrangement,
+    and nothing lines up parallel to the wall, which is what made the first
+    prop pass look like a shelf display rather than a street.
+    """
+    o = {"every": PROP_EVERY}
+    if opts:
+        o.update(opts)
+    md = geom.new_meshdata()
+    md["uvs"] = []
+    for u_i, u in enumerate(units):
+        if u_i % o["every"]:
+            continue
+        a, nrm, bx_, by_ = u["a"], u["nrm"], u["b"][0], u["b"][1]
+        L = math.hypot(bx_ - a[0], by_ - a[1])
+        if L < 1e-6:
+            continue
+        t = ((bx_ - a[0]) / L, (by_ - a[1]) / L)
+        z0 = float(base_z_of(u["bld"]))
+        seed = (u["bld"] * 7919 + u["edge"] * 131 + u_i * 17) & 0xFFFFFF
+        r1 = geom.hash01(seed)
+        r2 = geom.hash01(seed ^ 0x3C3C3C)
+        r3 = geom.hash01(seed ^ 0x7A1B2C)
+        n_here = 1 + (1 if r3 > 0.62 else 0)
+        for k in range(n_here):
+            # Separate hashes per attribute: driving kind, angle AND size from
+            # one value correlates them, so a street ends up with only the two
+            # kinds that value happens to land on. Adding the running index
+            # guarantees the whole library appears along a frontage even if the
+            # hash is poorly spread over a handful of samples.
+            r_kind = geom.hash01(seed ^ (0xA5A5 * (k + 1)))
+            r_ang = geom.hash01(seed ^ (0x5A5A * (k + 1)))
+            r_size = geom.hash01(seed ^ (0x33CC * (k + 1)))
+            along = u["t0"] + (u["t1"] - u["t0"]) * (0.18 + 0.64 * ((r1 + 0.37 * k) % 1.0))
+            out = CAVITY_D + PROP_OUT_MIN + (PROP_OUT_MAX - PROP_OUT_MIN) * ((r2 + 0.5 * k) % 1.0)
+            px = a[0] + t[0] * along + nrm[0] * out
+            py = a[1] + t[1] * along + nrm[1] * out
+            ang = (r_ang - 0.5) * 2.2       # +/- 63 deg off wall-parallel
+            pt, pn = _yaw(t, nrm, ang)
+            kind = (int(r_kind * len(_PROP_KINDS)) + u_i + k) % len(_PROP_KINDS)
+            _PROP_KINDS[kind](md, px, py, z0, pt, pn, r_size)
     return md
 
 
 # ============================================================================
 if __name__ == "__main__":
+    def _dot_out(v, u):
+        """How far a vertex sits along the unit's OUTWARD normal from its wall
+        plane. Positive = proud of the facade, which is the only place geometry
+        is visible (nothing cuts an opening in the wall)."""
+        n, a = u["nrm"], u["a"]
+        return (v[0] - a[0]) * n[0] + (v[1] - a[1]) * n[1]
+
     def check(md, label):
         assert md["faces"], label + ": empty"
         assert len(md["mats"]) == len(md["faces"]), label + ": mats"
@@ -532,7 +762,15 @@ if __name__ == "__main__":
     assert {MAT_GLASS, MAT_BOARD, MAT_FRAME, MAT_PIER} <= mats, sorted(mats)
     # exactly one pane per unit — a second, hidden lit plane is wasted geometry
     assert md["mats"].count(MAT_GLASS) == len(u2), md["mats"].count(MAT_GLASS)
-    assert MAT_AWNING in mats, "no awning emitted"
+    assert mats & set(MAT_AWNINGS), "no awning emitted"
+    assert MAT_LIGHT in mats, "cavity has no lit back wall"
+    # the cavity must have real depth: glass at the front, lit wall at the back
+    glass_d = [_dot_out(md["verts"][i], u2[0]) for f, m in zip(md["faces"], md["mats"])
+               if m == MAT_GLASS for i in f]
+    light_d = [_dot_out(md["verts"][i], u2[0]) for f, m in zip(md["faces"], md["mats"])
+               if m == MAT_LIGHT for i in f]
+    depth = min(glass_d) - max(light_d)
+    assert depth > 0.3, f"cavity is only {depth:.2f} m deep — no shop interior"
     zs = [v[2] for v in md["verts"]]
     assert min(zs) >= -1e-9, f"shopfront dips below the pavement: {min(zs)}"
     # nothing may poke through the building it is attached to
@@ -559,12 +797,61 @@ if __name__ == "__main__":
             f"— it will be hidden inside the facade"
     glass_y = [md["verts"][i][1] for f, m in zip(md["faces"], md["mats"])
                if m == MAT_GLASS for i in f]
-    assert abs(min(glass_y) + PANE_PROJ) < 1e-9, \
-        f"glazing should sit {PANE_PROJ} m proud: {min(glass_y)}"
+    assert abs(min(glass_y) + CAVITY_D) < 1e-9, \
+        f"glazing should sit {CAVITY_D} m proud at the cavity mouth: {min(glass_y)}"
     print(f"geometry ok ({len(md['faces'])} faces for {len(u2)} units, "
           f"{len(md['faces']) // len(u2)}/unit)")
 
     # determinism
     m2 = build_units(u2, blds, lambda bi: 0.0)
     assert m2["verts"] == md["verts"], "build must be deterministic"
+
+    # ---- pavement clutter: varied kind, position AND angle -------------------
+    # a long frontage, because 4 units cannot show whether the LIBRARY varies
+    long_ring2 = [(0.0, 0.0), (72.0, 0.0), (72.0, 12.0), (0.0, 12.0)]
+    blds2 = [{"ring": long_ring2, "height": 16.0}]
+    roads2 = [{"class": "residential", "pts": [(-20.0, -10.0), (95.0, -10.0)]}]
+    u3 = plan(blds2, roads2, [{"pos": (10.0, -0.4), "family": "retail", "kind": "gift"},
+                              {"pos": (55.0, -0.4), "family": "food", "kind": "cafe"}])
+    assert len(u3) >= 10, f"expected a long run of units, got {len(u3)}"
+    pm = build_props(u3, blds2, lambda bi: 0.0)
+    check(pm, "props")
+    pmats = set(pm["mats"])
+    assert len(pmats) >= 3, f"prop library not varying: {sorted(pmats)}"
+    pz = [v[2] for v in pm["verts"]]
+    assert min(pz) >= -1e-9 and max(pz) < 2.0, f"props z {min(pz)}..{max(pz)}"
+    # every prop must stand OUTSIDE the cavity mouth, on the pavement
+    outs = [_dot_out(v, u3[0]) for v in pm["verts"]]
+    assert min(outs) > CAVITY_D - 0.5, \
+        f"clutter is inside the shop cavity (min out {min(outs):.2f})"
+    # and they must NOT all share one yaw — that was the "shelf display" look
+    edges_xy = set()
+    for f in pm["faces"]:
+        p0, p1 = pm["verts"][f[0]], pm["verts"][f[1]]
+        d = math.hypot(p1[0] - p0[0], p1[1] - p0[1])
+        if d > 1e-6:
+            edges_xy.add(round(math.atan2(p1[1] - p0[1], p1[0] - p0[0]), 2))
+    assert len(edges_xy) > 4, f"props share too few orientations: {edges_xy}"
+    assert build_props(u3, blds2, lambda bi: 0.0)["verts"] == pm["verts"], \
+        "props must be deterministic"
+    print(f"props ok ({len(pm['faces'])} faces, {len(edges_xy)} distinct angles, "
+          f"materials {sorted(pmats)})")
+
+    # ---- shop-name lettering: sanitising and anchor placement ---------------
+    assert sign_text("Česká spořitelna") == "Česká spořitelna", "diacritics dropped"
+    assert sign_text("Bageterie ❤ Praha") == "Bageterie  Praha".replace("  ", " "), \
+        sign_text("Bageterie ❤ Praha")
+    assert sign_text("") == "" and sign_text(None) == ""
+    assert sign_text("X") == "", "one-character names are not worth lettering"
+    assert sign_text("a" * 40) == "", "over-long names must be skipped, not squeezed"
+    assert all(ord(c) <= SIGN_MAX_CODEPOINT or c == " "
+               for c in sign_text("Café ❤ Müller ✓")), "unrenderable glyph kept"
+    an = sign_anchor(u3[0], blds2, 0.0)
+    assert an is not None
+    assert _dot_out((an["pos"][0], an["pos"][1]), u3[0]) > CAVITY_D, \
+        "lettering must sit proud of the signboard face"
+    assert an["pos"][2] > 2.0, f"lettering too low on the facade: {an['pos'][2]}"
+    assert 0.2 < an["cap"] < FASCIA_H, an["cap"]
+    print(f"sign text ok (cap {an['cap']:.2f} m at z={an['pos'][2]:.2f}, "
+          f"emoji stripped, diacritics kept)")
     print("ALL shopfronts self-tests passed")

@@ -22,17 +22,22 @@ const MODELS = {
   nano: {
     slug: 'google/nano-banana',
     // Array-valued input, and the only model here that can lock the framing.
+    // With no --in the array is omitted and the model generates from the prompt
+    // alone, which is how texture/poster art gets made (nothing to preserve).
     body: (dataUri, aspect) => ({
       prompt: null, // filled by caller
-      image_input: [dataUri],
-      aspect_ratio: aspect ?? 'match_input_image',
+      ...(dataUri ? { image_input: [dataUri] } : {}),
+      aspect_ratio: dataUri ? (aspect ?? 'match_input_image') : (aspect ?? '3:4'),
       output_format: 'png',
     }),
   },
   grok: {
     slug: 'xai/grok-imagine-image',
     // Single string input; `aspect_ratio` is ignored while editing an image.
-    body: (dataUri) => ({ prompt: null, image: dataUri }),
+    body: (dataUri, aspect) => ({
+      prompt: null,
+      ...(dataUri ? { image: dataUri } : { aspect_ratio: aspect ?? '3:4' }),
+    }),
   },
 }
 
@@ -92,9 +97,11 @@ async function run({ slug, body }) {
 const args = parseArgs(process.argv.slice(2))
 const inPath = args.in
 const prompt = args.prompt
-if (!inPath || !prompt) {
-  console.error('usage: node tools/concept-image.mjs --in <render.png> --prompt "<art direction>"')
+if (!prompt) {
+  console.error('usage: node tools/concept-image.mjs --prompt "<art direction>" [--in <render.png>]')
   console.error('       [--model nano|grok] [--out <dir>] [--tag <name>] [--aspect <ratio>]')
+  console.error('  --in  image-to-image: preserves the render being reviewed (concepts)')
+  console.error('  omit  text-to-image:  generates flat art (poster/texture libraries)')
   process.exit(2)
 }
 
@@ -103,10 +110,10 @@ if (!model) throw new Error(`unknown --model "${args.model}" (nano|grok)`)
 
 const outDir = args.out ?? 'renders/concepts'
 const tag = args.tag ?? 'concept'
-const stem = basename(inPath, extname(inPath))
+const stem = inPath ? basename(inPath, extname(inPath)) : 'gen'
 
-console.error(`→ ${model.slug}  ${inPath}`)
-const body = { ...model.body(await toDataUri(inPath), args.aspect), prompt }
+console.error(`→ ${model.slug}  ${inPath ?? '(text-to-image)'}`)
+const body = { ...model.body(inPath ? await toDataUri(inPath) : null, args.aspect), prompt }
 const pred = await run({ slug: model.slug, body })
 // Both models return a single URL; tolerate the array form defensively.
 const url = Array.isArray(pred.output) ? pred.output[0] : pred.output
