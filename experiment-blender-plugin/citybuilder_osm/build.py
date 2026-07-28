@@ -799,7 +799,18 @@ def build_scene(context, graph, params, progress=None):
                 elevs.extend(s["elev"] if not elevs else s["elev"][1:])
             if len(pts) < 2:
                 continue
+            # The masonry must span the WHOLE deck, not just the carriageway:
+            # a deck's footways are absorbed into the host as sidepaths, and the
+            # road sweep lays them outboard of the carriageway edge. Sizing the
+            # arch on carriageway width alone puts its parapets at that same
+            # edge, so the pavements end up OUTSIDE the structure and invisible
+            # from the deck. Symmetric (2x the widest walk) keeps both inboard.
             width = max(graph["roads"][ri]["width"] for ri in lm["road_idxs"])
+            walk = 0.0
+            for ri in lm["road_idxs"]:
+                for sp in (graph["roads"][ri].get("sidepaths") or []):
+                    walk = max(walk, max(0.0, float(sp.get("width") or 0.0)))
+            width += 2.0 * walk
             try:
                 if lm["kind"] == "suspension":
                     md = landmarks_gen.build_suspension(pts, elevs, width, lm.get("color"))

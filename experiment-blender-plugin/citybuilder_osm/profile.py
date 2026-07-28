@@ -369,20 +369,43 @@ def _frame_side(md, ctx, s, curb_w, verge_w, foot_w, caps, cycle_w=0.0):
     _wall(md, ctx, outer_d, z_found, outer_top, "concrete", s)
 
 
-def _bridge_extras(md, ctx, caps, sidepaths=None):
-    """Bridge deck extras: slab underside 0.7 down, fascia walls, and solid
-    1.05 x 0.35 parapets at the outer deck edge.
+def _bridge_walkways(md, ctx, caps, sidepaths=None):
+    """Kerb + raised footway on each side of a bridge deck, returning the
+    walkway width per side.
 
     sidepaths: [{"side": +1|-1, "width": m}] absorbed footways (roadmerge). A
     bridge never runs the framed-side branch, so a footway merged into a bridge
-    host has to be built HERE or it disappears: each one becomes a kerb-height
-    walkway between the carriageway edge and the parapet, i.e. inside the
-    structure, which is where a real deck's pavements sit."""
+    host has to be built HERE or it disappears.
+
+    Kept separate from _bridge_extras because a LANDMARK span suppresses the
+    extras (its stone mesh owns the slab, fascia and parapets) but still needs
+    its pavements — the landmark mesh has none, so otherwise the deck's
+    absorbed footways would be built by nobody at all."""
     n, half = ctx["n"], ctx["half"]
     walk = {1: 0.0, -1: 0.0}
     for sp in (sidepaths or []):
         si = 1 if (sp.get("side") or 0) >= 0 else -1
         walk[si] = max(walk[si], max(0.0, float(sp.get("width") or 0.0)))
+    for s in (1.0, -1.0):
+        si = 1 if s > 0 else -1
+        if walk[si] <= 1e-6:
+            continue
+        ln = 1.0 if s > 0 else -1.0
+        z_edge = [_surf_z(ctx, i, ln) for i in range(n)]
+        z_walk = [z + CURB_H for z in z_edge]
+        outer = s * (half + walk[si])
+        # kerb up off the carriageway, then the walkway out to the parapet line
+        _wall(md, ctx, s * half, z_edge, z_walk, "curb", s)
+        _top_strip(md, ctx, s * half, z_walk, outer, z_walk, "sidewalk")
+        caps.append((s * half, z_walk, outer, z_walk, True))
+    return walk
+
+
+def _bridge_extras(md, ctx, caps, sidepaths=None):
+    """Bridge deck extras: slab underside 0.7 down, fascia walls, and solid
+    1.05 x 0.35 parapets at the outer deck edge, outboard of any walkway."""
+    n, half = ctx["n"], ctx["half"]
+    walk = _bridge_walkways(md, ctx, caps, sidepaths)
     # the slab spans the full structure: carriageway + both walkways
     d_out = {1: half + walk[1], -1: -(half + walk[-1])}
     z_bot = [e - DECK_T for e in ctx["elev"]]
@@ -392,15 +415,8 @@ def _bridge_extras(md, ctx, caps, sidepaths=None):
         ln = 1.0 if s > 0 else -1.0
         z_edge = [_surf_z(ctx, i, ln) for i in range(n)]
         outer = d_out[si]
-        if walk[si] > 1e-6:
-            # kerb up off the carriageway, then the walkway out to the parapet
-            z_walk = [z + CURB_H for z in z_edge]
-            _wall(md, ctx, s * half, z_edge, z_walk, "curb", s)
-            _top_strip(md, ctx, s * half, z_walk, outer, z_walk, "sidewalk")
-            caps.append((s * half, z_walk, outer, z_walk, True))
-            z_par_base = z_walk
-        else:
-            z_par_base = z_edge
+        z_par_base = ([z + CURB_H for z in z_edge] if walk[si] > 1e-6
+                      else z_edge)
         # fascia: outer deck edge down to the slab underside
         _wall(md, ctx, outer, z_bot, z_par_base, "concrete", s)
         # parapet: outer wall shares the fascia seam; inner wall stands on the
@@ -460,7 +476,9 @@ def sweep_road(seg, opts=None):
     if bridge and o["bridge_extras"]:
         _bridge_extras(md, ctx, caps, seg.get("sidepaths"))
     elif bridge:
-        pass  # landmark mesh owns the slab, fascia and parapets for this span
+        # landmark mesh owns the slab, fascia and parapets for this span — but
+        # not its pavements, so those are still ours to build
+        _bridge_walkways(md, ctx, caps, seg.get("sidepaths"))
     elif cls in _FRAMELESS or not o["framed"]:
         for s in (1.0, -1.0):  # short side skirts down to elev-0.35
             edge = ztab[4] if s > 0 else ztab[0]
@@ -962,6 +980,25 @@ if __name__ == "__main__":
     assert abs(min(wz) - (8.0 - DECK_T)) < 1e-9, "slab underside missing"
     print(f"bridge+footways: deck {2 * 4.0} m + walks 2.5/1.8 -> "
           f"structure {max(lat) - min(lat):.1f} m, max z={max(wz):.2f}")
+
+    # a LANDMARK span suppresses the extras (the stone mesh owns slab/fascia/
+    # parapets) but must STILL get its pavements — the landmark mesh has none,
+    # so suppressing them wholesale silently strips the deck's footways.
+    lmd = sweep_road(wseg, {"bridge_extras": False})
+    check(lmd, "landmark span sweep")
+    assert "sidewalk" in lmd["mats"] and "curb" in lmd["mats"], \
+        f"landmark deck lost its pavements: {sorted(set(lmd['mats']))}"
+    lz = [v[2] for v in lmd["verts"]]
+    assert abs(max(lz) - (8.0 + CURB_H)) < 1e-9, \
+        f"no parapet expected, walkway is the top: {max(lz)}"
+    # only the band end caps reach below the surface (cap_bot = deck - DECK_T);
+    # the slab/fascia/parapet the landmark mesh owns are all absent, so the
+    # sweep is strictly lighter than the full-extras one
+    assert abs(min(lz) - (8.0 - DECK_T)) < 1e-9, min(lz)
+    assert len(lmd["faces"]) < len(wmd["faces"]), \
+        f"extras not suppressed: {len(lmd['faces'])} vs {len(wmd['faces'])}"
+    print(f"landmark span: pavements kept, parapet/slab suppressed "
+          f"({len(lmd['faces'])} faces vs {len(wmd['faces'])}, max z={max(lz):.2f})")
 
     # --- 6. internal / degenerate segs emit nothing ------------------------
     iseg = mk(pts, internal=True)

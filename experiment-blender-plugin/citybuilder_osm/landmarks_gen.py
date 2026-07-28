@@ -132,6 +132,27 @@ def _quad_strip(md, line_a, line_b, mat, uvs=None):
                   mat, uv=(uvs[i] if uvs else None))
 
 
+def _wall_uvs(line_a, line_b, cums):
+    """UVs for a vertical masonry strip: u = metres along, v = height.
+
+    UVs here are WORLD METRES (matlib divides by the asset's size_m), matching
+    the deck's own convention. Without these the stone faces carry no UV at all
+    and a photo texture collapses to flat colour — which is why the masonry
+    used to be a tinted concrete swatch rather than visible coursing.
+    """
+    return [[(cums[i], line_a[i][2]), (cums[i + 1], line_a[i + 1][2]),
+             (cums[i + 1], line_b[i + 1][2]), (cums[i], line_b[i][2])]
+            for i in range(len(line_a) - 1)]
+
+
+def _flat_uvs(cums, lat_a, lat_b):
+    """UVs for a horizontal masonry strip (soffit, parapet cap): u = lateral
+    metres from the centreline, v = metres along."""
+    return [[(lat_a, cums[i]), (lat_a, cums[i + 1]),
+             (lat_b, cums[i + 1]), (lat_b, cums[i])]
+            for i in range(len(cums) - 1)]
+
+
 WING_SPLAY = math.radians(35.0)   # plan flare of a wing wall off the bridge axis
 WING_T = 0.45                     # wing wall thickness (matches the parapet)
 
@@ -165,20 +186,29 @@ def _wing_walls(md, plan, half, top_z, uz, ground, n):
             i_bot = [(ax + ix, ay + iy, a_bot), (bx + ix, by + iy, b_bot)]
             # walls: a=top,b=bottom faces the +normal side of the wing run, so
             # the left wing (s=+1) uses that order and the right wing flips it
+            wc = [0.0, math.hypot(bx - ax, by - ay)]   # arc along the wing run
             if s > 0:
-                _quad_strip(md, o_top, o_bot, MAT_STONE)   # outer, faces out
-                _quad_strip(md, i_bot, i_top, MAT_STONE)   # inner, faces in
-                _quad_strip(md, i_top, o_top, MAT_STONE)   # coping, faces up
+                _quad_strip(md, o_top, o_bot, MAT_STONE,   # outer, faces out
+                            uvs=_wall_uvs(o_top, o_bot, wc))
+                _quad_strip(md, i_bot, i_top, MAT_STONE,   # inner, faces in
+                            uvs=_wall_uvs(i_bot, i_top, wc))
+                _quad_strip(md, i_top, o_top, MAT_STONE,   # coping, faces up
+                            uvs=_flat_uvs(wc, 0.0, WING_T))
             else:
-                _quad_strip(md, o_bot, o_top, MAT_STONE)
-                _quad_strip(md, i_top, i_bot, MAT_STONE)
-                _quad_strip(md, o_top, i_top, MAT_STONE)
+                _quad_strip(md, o_bot, o_top, MAT_STONE,
+                            uvs=_wall_uvs(o_bot, o_top, wc))
+                _quad_strip(md, i_top, i_bot, MAT_STONE,
+                            uvs=_wall_uvs(i_top, i_bot, wc))
+                _quad_strip(md, o_top, i_top, MAT_STONE,
+                            uvs=_flat_uvs(wc, 0.0, WING_T))
             # close the far end of the wing (order gives +wing-direction normal)
             quad = ([o_bot[1], o_top[1], i_top[1], i_bot[1]] if s > 0
                     else [i_bot[1], i_top[1], o_top[1], o_bot[1]])
             b0 = len(md["verts"])
             md["verts"].extend(quad)
-            _add_face(md, [b0, b0 + 1, b0 + 2, b0 + 3], MAT_STONE)
+            _add_face(md, [b0, b0 + 1, b0 + 2, b0 + 3], MAT_STONE,
+                      uv=[(0.0, q[2]) if k < 2 else (WING_T, q[2])
+                          for k, q in enumerate(quad)])
 
 
 def _box_ring(c, t, n, len_along, len_across):
@@ -534,13 +564,21 @@ def build_arch(centerline, elevs, width, color, water_y=-1.2, towers=False,
     il_d, il_t = line(in_l, deck_z), line(in_l, top_z)
     ir_d, ir_t = line(in_r, deck_z), line(in_r, top_z)
 
-    _quad_strip(md, ol_u, or_u, MAT_STONE)  # soffit (faces down)
-    _quad_strip(md, ol_t, ol_u, MAT_STONE)  # left spandrel/parapet outer (+n)
-    _quad_strip(md, or_u, or_t, MAT_STONE)  # right spandrel/parapet outer (−n)
-    _quad_strip(md, il_d, il_t, MAT_STONE)  # left parapet inner (−n)
-    _quad_strip(md, ir_t, ir_d, MAT_STONE)  # right parapet inner (+n)
-    _quad_strip(md, il_t, ol_t, MAT_STONE)  # left parapet cap (up)
-    _quad_strip(md, or_t, ir_t, MAT_STONE)  # right parapet cap (up)
+    p_in = half - 0.45                      # parapet inner face lateral
+    _quad_strip(md, ol_u, or_u, MAT_STONE,   # soffit (faces down)
+                uvs=_flat_uvs(cums, half, -half))
+    _quad_strip(md, ol_t, ol_u, MAT_STONE,   # left spandrel/parapet outer (+n)
+                uvs=_wall_uvs(ol_t, ol_u, cums))
+    _quad_strip(md, or_u, or_t, MAT_STONE,   # right spandrel/parapet outer (−n)
+                uvs=_wall_uvs(or_u, or_t, cums))
+    _quad_strip(md, il_d, il_t, MAT_STONE,   # left parapet inner (−n)
+                uvs=_wall_uvs(il_d, il_t, cums))
+    _quad_strip(md, ir_t, ir_d, MAT_STONE,   # right parapet inner (+n)
+                uvs=_wall_uvs(ir_t, ir_d, cums))
+    _quad_strip(md, il_t, ol_t, MAT_STONE,   # left parapet cap (up)
+                uvs=_flat_uvs(cums, p_in, half))
+    _quad_strip(md, or_t, ir_t, MAT_STONE,   # right parapet cap (up)
+                uvs=_flat_uvs(cums, -half, -p_in))
     wdt = 2.0 * (half - 0.45)
     deck_uvs = [[(0.0, cums[i]), (0.0, cums[i + 1]), (wdt, cums[i + 1]), (wdt, cums[i])]
                 for i in range(len(pts2) - 1)]
@@ -562,7 +600,11 @@ def build_arch(centerline, elevs, width, color, water_y=-1.2, towers=False,
             b0 = len(md["verts"])
             md["verts"].extend([a_lo, a_hi, b_hi, b_lo])
             idx = [b0, b0 + 1, b0 + 2, b0 + 3]
-            _add_face(md, list(reversed(idx)) if flip else idx, MAT_STONE)
+            # cap lies in the end plane: u = lateral from centreline, v = height
+            uv = [(half, a_lo[2]), (half, a_hi[2]),
+                  (-half, b_hi[2]), (-half, b_lo[2])]
+            _add_face(md, list(reversed(idx)) if flip else idx, MAT_STONE,
+                      uv=list(reversed(uv)) if flip else uv)
 
     if ground is not None:
         _wing_walls(md, plan, half, top_z, uz, ground, len(stations))
@@ -841,6 +883,18 @@ if __name__ == "__main__":
     assert abs(max(azs) - (6.55 + 1.05)) < 1e-6  # parapet top
     assert MAT_DECK in arch["mats"] and MAT_STONE in arch["mats"]
     check_exitable(arch, "arch", 150.0, 6.55, 5.0 - 0.45)  # parapet inner face
+    # Every masonry face must carry UVs spanning real metres, or the photo
+    # texture has nothing to sample across and the stone renders as flat colour
+    # (the reason the arch used to be a tinted concrete swatch).
+    stone_uv = [uv for uv, m in zip(arch["uvs"], arch["mats"])
+                if m == MAT_STONE]
+    assert stone_uv and all(uv is not None for uv in stone_uv), \
+        f"{sum(1 for u in stone_uv if u is None)}/{len(stone_uv)} stone faces have no UV"
+    spans = [max(max(p[k] for p in uv) - min(p[k] for p in uv) for k in (0, 1))
+             for uv in stone_uv]
+    assert min(spans) > 0.05, f"degenerate stone UV span {min(spans)}"
+    print(f"stone UVs ok: {len(stone_uv)} faces, "
+          f"span {min(spans):.2f}..{max(spans):.2f} m")
 
     # --- wing walls: the span must land on the bank, not stop in mid-air ---
     GZ = 4.0                                   # flat bank 4 m above datum
