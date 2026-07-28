@@ -1,4 +1,4 @@
-# CityBuilder OSM — Blender add-on (v0.5 "production")
+# CityBuilder OSM — Blender add-on (v0.9.0)
 
 Build a game-ready 3D city in Blender from OpenStreetMap: **framed roads** (curbs,
 sidewalks, grass verges, lane markings, crosswalks, junction pads), **elevation**
@@ -12,7 +12,7 @@ Docs: [PLAN.md](PLAN.md) (roadmap) · [SPEC.md](SPEC.md) (module contracts) ·
 
 ```
 citybuilder_osm/            add-on source (Blender extension, pure stdlib)
-citybuilder_osm-0.7.0.zip   ready-to-install package (rebuild after ANY source edit)
+citybuilder_osm-0.9.0.zip   ready-to-install package (rebuild after ANY source edit)
 test_headless.py            integration matrix (quick | prague | goldengate)
 test_matlib.py/test_export.py  Blender-side module tests
 showcase.py                 Cycles beauty renders from a saved .blend
@@ -20,12 +20,12 @@ showcase.py                 Cycles beauty renders from a saved .blend
 
 ## Install / upgrade
 
-> If v0.1 is already installed, installing the new zip over it upgrades in place
+> If an earlier version is already installed, installing the new zip over it upgrades in place
 > (same extension id). Restart Blender afterwards.
 
 1. Blender 4.2+ (tested on 5.1): https://www.blender.org/download/ or `brew install --cask blender`.
 2. **Edit ▸ Preferences ▸ Get Extensions ▸ ˅ (top-right) ▸ Install from Disk…** → pick
-   `citybuilder_osm-0.7.0.zip`.
+   `citybuilder_osm-0.9.0.zip`.
 3. **Preferences ▸ System ▸ Network → enable "Allow Online Access"** (OSM fetch; DEM
    terrain and photo textures also download on first use).
 
@@ -67,8 +67,8 @@ reinstall after every source change, then restart Blender:
 
 ```sh
 blender --command extension build --source-dir citybuilder_osm \
-        --output-filepath citybuilder_osm-0.7.0.zip
-blender --command extension install-file --repo user_default --enable citybuilder_osm-0.7.0.zip
+        --output-filepath citybuilder_osm-0.9.0.zip
+blender --command extension install-file --repo user_default --enable citybuilder_osm-0.9.0.zip
 ```
 
 Keep the zip filename in step with `version` in `citybuilder_osm/blender_manifest.toml`,
@@ -79,7 +79,7 @@ and delete superseded zips so nobody installs a stale one.
 - Map data: **© OpenStreetMap contributors (ODbL 1.0)** — embedded in every export.
 - DEM terrain: Terrain tiles by Mapzen/Tilezen via AWS Open Data; SRTM/3DEP courtesy USGS.
 
-## Known limits (v0.6.1 → see PLAN.md roadmap)
+## Known limits (see PLAN.md roadmap)
 
 - Hipped roofs are ridge approximations (bpypolyskel vendoring is v0.6); complex/concave
   footprints fall back to flat.
