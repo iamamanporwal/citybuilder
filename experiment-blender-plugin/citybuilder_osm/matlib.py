@@ -882,6 +882,50 @@ def _awning(hex_a, hex_b, stripe_m=0.28):
     return build
 
 
+def _tile_riser(hex_tile, hex_grout, tile_m=0.15):
+    """Glazed tile stall riser: a grout grid in UV metres.
+
+    Same trick as _awning — driving the grid from object metres keeps the tile a
+    real 15 cm whatever the shop's frontage is. A butcher or a fishmonger tiles
+    its riser so it can be hosed down, so the grid is a genuine trade signal
+    rather than decoration.
+    """
+    def build(mat):
+        nt, bsdf = _reset(mat, hex_tile, 0.22)
+        tc = nt.nodes.new("ShaderNodeTexCoord")
+        tc.location = (-1300, 0)
+        sep = nt.nodes.new("ShaderNodeSeparateXYZ")
+        sep.location = (-1120, 0)
+        nt.links.new(tc.outputs["Object"], sep.inputs["Vector"])
+        grout = None
+        for i, axis in enumerate(("X", "Z")):
+            div = _math(nt, "DIVIDE", sep.outputs[axis], tile_m, (-940, -i * 220))
+            frac = _math(nt, "FRACT", div.outputs[0], None, (-780, -i * 220))
+            # a thin band at each tile edge is the grout line
+            line = _math(nt, "GREATER_THAN", frac.outputs[0], 0.90, (-620, -i * 220))
+            grout = (line if grout is None else
+                     _math(nt, "MAXIMUM", grout.outputs[0], line.outputs[0],
+                           (-460, -110)))
+        mx = _mix(nt, "RGBA", "MIX", (-260, 0))
+        mx.label = "tile grout"
+        nt.links.new(grout.outputs[0], _in(mx, "Factor_Float"))
+        _in(mx, "A_Color").default_value = _hex_rgba(hex_tile)
+        _in(mx, "B_Color").default_value = _hex_rgba(hex_grout)
+        nt.links.new(_outp(mx, "Result_Color"), bsdf.inputs["Base Color"])
+        # glazed tile is the glossiest thing on a shopfront
+        _set(bsdf, "Roughness", 0.16)
+    return build
+
+
+def _build_pharma_cross(mat):
+    """The green cross every European pharmacy hangs off its facade. Emissive,
+    because it is a lit sign and reads at the end of a street when paint does
+    not."""
+    nt, bsdf = _reset(mat, "#1f8b46", 0.35)
+    _set(bsdf, ("Emission Color", "Emission"), _hex_rgba("#3fd97a"))
+    _set(bsdf, "Emission Strength", 6.0)
+
+
 def _build_neon(mat):
     """Neon tube: strongly emissive so it reads as a light source, not paint."""
     nt, bsdf = _reset(mat, "#ff5bb0", 0.30)
@@ -1380,6 +1424,42 @@ MATERIALS = {
     "awning_red":     ("Awning red",      _awning("#a5342b", "#f0e6d2")),
     "awning_green":   ("Awning green",    _awning("#2f6042", "#f0e6d2")),
     "awning_ochre":   ("Awning ochre",    _awning("#b8862f", "#3c3a36")),
+    # ---- trade palette (shopfronts.TRADES) ----------------------------------
+    # A street of identical bays reads as one repeated asset however good that
+    # asset is, and the single strongest cue that two shops are DIFFERENT shops
+    # is the fascia colour — it is the largest flat area on the frontage and the
+    # first thing the eye lands on. These are the historic signwriting colours a
+    # European old town actually uses: deep saturated grounds for lettering to
+    # sit on, never bright primaries.
+    "fascia_cream":   ("Fascia cream",    _mottled("#d8cdb2", 0.70, var=0.06, scale=0.5, detail=3)),
+    "fascia_red":     ("Fascia oxblood",  _mottled("#6e2229", 0.66, var=0.08, scale=0.5, detail=3)),
+    "fascia_navy":    ("Fascia navy",     _mottled("#25384f", 0.66, var=0.07, scale=0.5, detail=3)),
+    "fascia_green":   ("Fascia green",    _mottled("#1f5137", 0.66, var=0.07, scale=0.5, detail=3)),
+    "fascia_yellow":  ("Fascia ochre",    _mottled("#b98726", 0.68, var=0.08, scale=0.5, detail=3)),
+    "fascia_black":   ("Fascia black",    _mottled("#20211f", 0.58, var=0.05, scale=0.5, detail=3)),
+    "fascia_teal":    ("Fascia teal",     _mottled("#1d4b4e", 0.66, var=0.07, scale=0.5, detail=3)),
+    "fascia_maroon":  ("Fascia maroon",   _mottled("#4a2230", 0.66, var=0.07, scale=0.5, detail=3)),
+    "fascia_olive":   ("Fascia olive",    _mottled("#4c4a2a", 0.68, var=0.08, scale=0.5, detail=3)),
+    "fascia_grey":    ("Fascia grey",     _mottled("#5b5f60", 0.68, var=0.06, scale=0.5, detail=3)),
+    # joinery: the frame colour a trade paints its shopfront timber
+    "frame_timber":   ("Frame timber",    _mottled("#6b4a2c", 0.68, var=0.09, scale=0.8, detail=4)),
+    "frame_dark":     ("Frame dark",      _plain("#2a2b28", 0.66)),
+    "frame_navy":     ("Frame navy",      _plain("#22303f", 0.66)),
+    "frame_white":    ("Frame white",     _mottled("#dcd8cf", 0.74, var=0.04, scale=0.6, detail=3)),
+    # stall riser: the solid base under the glazing, and a real trade signal —
+    # a butcher tiles it so it can be hosed down, a bank faces it in stone
+    "riser_tile":     ("Riser glazed tile", _tile_riser("#e8e6df", "#b9b4a6")),
+    "riser_stone":    ("Riser stone",     _mottled("#a8a29a", 0.80, var=0.07, scale=0.35, detail=4)),
+    "riser_timber":   ("Riser timber",    _mottled("#4f3826", 0.70, var=0.10, scale=0.9, detail=4)),
+    # goods seen through the glass: bread, books, produce, cloth. Distinct
+    # albedo is enough at street distance — what matters is that the interiors
+    # are not all the same cream shelf.
+    "goods_bread":    ("Goods bread",     _mottled("#c08b4a", 0.82, var=0.14, scale=2.5, detail=5)),
+    "goods_books":    ("Goods books",     _mottled("#7a4436", 0.80, var=0.20, scale=3.0, detail=5)),
+    "goods_produce":  ("Goods produce",   _mottled("#4f7a35", 0.78, var=0.24, scale=3.0, detail=5)),
+    "goods_cloth":    ("Goods cloth",     _mottled("#8e7f93", 0.84, var=0.16, scale=2.0, detail=4)),
+    "goods_meat":     ("Goods meat",      _mottled("#9c4a4a", 0.74, var=0.16, scale=2.5, detail=5)),
+    "pharma_cross":   ("Pharmacy cross",  _build_pharma_cross),
     # printed advertisement artwork (generated, shipped in assets/posters)
     "poster_a":       ("Poster coffee",   _poster("poster_a.jpg")),
     "poster_b":       ("Poster theatre",  _poster("poster_b.jpg")),
@@ -1477,6 +1557,14 @@ if __name__ == "__main__":
                   # awning fabrics and poster artwork are libraries picked per
                   # shop by hash, so every variant must be declared here
                   "awning", "awning_red", "awning_green", "awning_ochre",
+                  # trade palette (shopfronts.TRADES)
+                  "fascia_cream", "fascia_red", "fascia_navy", "fascia_green",
+                  "fascia_yellow", "fascia_black", "fascia_teal",
+                  "fascia_maroon", "fascia_olive", "fascia_grey",
+                  "frame_timber", "frame_dark", "frame_navy", "frame_white",
+                  "riser_tile", "riser_stone", "riser_timber",
+                  "goods_bread", "goods_books", "goods_produce",
+                  "goods_cloth", "goods_meat", "pharma_cross",
                   "poster_a", "poster_b", "poster_c", "poster_d"}
     assert set(MATERIALS) == SPEC_KEYS | EXTRA_KEYS, sorted(set(MATERIALS) ^ (SPEC_KEYS | EXTRA_KEYS))
 

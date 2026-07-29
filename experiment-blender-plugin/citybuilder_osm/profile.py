@@ -760,7 +760,12 @@ def bridge_piers(seg, ground_z):
     if length < 1.0:
         return md
     width = ctx["half"] * 2.0
-    n_spans = max(1, int(round(length / PIER_SPACING)))
+    # At least TWO spans, i.e. at least one column: a raised deck shorter than
+    # ~36 m used to round to a single span, and `range(1, 1)` is empty — so the
+    # short bridges that needed support most got none and read as a slab
+    # floating over the street. The clearance test below still skips columns
+    # under a deck that is riding the ground.
+    n_spans = max(2, int(round(length / PIER_SPACING)))
     for k in range(1, n_spans):
         s = length * k / n_spans
         i, t = _locate(ctx, s)
@@ -957,6 +962,14 @@ if __name__ == "__main__":
     assert not none["faces"], "piers must skip low clearance"
     assert not bridge_piers(mk(pts), lambda x, y: 0.0)["faces"], \
         "piers only for bridge segs"
+    # A SHORT raised deck must still be held up by something (regression: a
+    # 20 m span rounded to one pier bay and got no column at all).
+    spts = [(float(x), 0.0) for x in range(0, 21, 5)]
+    sh = bridge_piers(mk(spts, elev=[7.0] * 5, width=6.0, bridge=True),
+                      lambda x, y: 0.0)
+    assert sh["faces"], "a 20 m raised deck must get a pier"
+    sx = [v[0] for f in sh["faces"] for v in (sh["verts"][i] for i in f)]
+    assert 9.0 < sum(sx) / len(sx) < 11.0, "the column belongs at mid-span"
     print(f"bridge: max z={max(bz):.2f} (deck+{PARAPET_H}), "
           f"pier faces={len(piers['faces'])}")
 

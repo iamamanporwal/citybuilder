@@ -47,6 +47,7 @@ def _opt(name, default=None):
 
 JSON_OUT = _opt("--json")
 SHOTS = _opt("--shots")
+GRID = int(_opt("--grid", 0))     # >0: material-blind lattice sweep, step in px
 GATE = "--gate" in argv
 argv = [a for a in argv if not a.startswith("--")]
 N_POSES = int(argv[0]) if argv else 8
@@ -55,6 +56,11 @@ RES_X, RES_Y = 960, 540
 DOLLY_M = 0.03          # camera step between the two renders
 EYE_H = 1.6             # driver eye height above the road surface
 GATE_PPM = 100.0        # spec §5: < 0.01 % of frame
+GRID_GATE_PCT = 0.5     # --grid: share of VISIBLE SURFACE allowed to contest.
+                        # Not comparable to GATE_PPM — that is a fraction of the
+                        # whole frame including sky, this is a fraction of the
+                        # surface actually hit, and it counts same-material
+                        # fights the render method cannot see at all.
 TMP = bpy.app.tempdir
 
 # Two surfaces contest a pixel when their depths are closer than the depth
@@ -67,6 +73,8 @@ NEAR, FAR = 0.4, 2400.0
 Z_CONTEST_MIN = 0.002   # 2 mm: below this, treat as coplanar regardless
 Z_CONTEST_SLACK = 4.0   # flag anything within this many depth quanta
 NORMAL_ALIGN = 0.866    # |dot(n1, n2)| >= this (30 deg) = coplanar, not a corner
+PLANE_TOL_MIN = 0.01    # each face's centroid must lie this close to the other's
+                        # plane before the pair counts as coplanar (see below)
 
 
 def contest_window(dist):
@@ -164,9 +172,14 @@ def driver_poses(scene, n):
         if len(poses) >= n:
             break
         cl = r["centerline"]           # [x, y_up, z] with z = -north
-        k = len(cl) // 2
+        # Pick the vertex that STARTS the middle segment. `len(cl) // 2` indexes
+        # the final vertex of a 2-point centreline, so p0 and p1 came out
+        # identical, the pose was dropped as degenerate, and every straight road
+        # in the city fell through to the fallback ring below — 7 of 8 poses were
+        # aimed at the origin from 60 m and never saw a facade at driver height.
+        k = min(len(cl) - 2, len(cl) // 2)
         ax, ay, az = cl[k]
-        bx, by, bz = cl[min(k + 1, len(cl) - 1)]
+        bx, by, bz = cl[k + 1]
         # export axes -> scene axes: (x, y_north = -z, z_up = y)
         p0 = Vector((ax, -az, ay + EYE_H))
         p1 = Vector((bx, -bz, by + EYE_H))
@@ -209,19 +222,98 @@ def contested(scene, deps, org, d):
     surfaces diverge immediately. Coplanar surfaces (the real defect) have
     near-parallel normals; a corner does not.
     """
-    hit, loc, n1, _f, _o, _m = scene.ray_cast(deps, org, d)
+    return contest_detail(scene, deps, org, d) is not None
+
+
+def contest_detail(scene, deps, org, d):
+    """As contested(), but returns ((mat_a, mat_b), (obj_a, obj_b), dist) so a
+    caller can attribute the fight, or None when nothing is contesting.
+
+    Attribution is what makes a number actionable: "3 ppm" says a scene is
+    nearly clean, but "62 % of it is building_wall against itself" says which
+    line of code to go and change.
+    """
+    hit, loc, n1, _f, o1, _m = scene.ray_cast(deps, org, d)
     if not hit:
-        return False
+        return None
     d0 = (loc - org).length
-    hit2, loc2, n2, _f2, _o2, _m2 = scene.ray_cast(deps, loc + d * 1e-4, d)
+    # Re-cast past the first surface, SKIPPING the face we just left.
+    #
+    # This is the whole ballgame. Restarting a fixed 1e-4 m past the hit looks
+    # safe and is not: a city sits 400-700 m from the world origin, where float
+    # resolution is ~3e-5 m, so 0.1 mm is a couple of epsilons and the ray
+    # simply hits the SAME polygon again. Every such self-hit then looks like
+    # two perfectly coplanar surfaces 0.1 mm apart — a textbook z-fight that
+    # does not exist. Measured on Prague r=500 that artefact WAS the metric:
+    # it manufactured 469 "contested" samples, all of them one face reported
+    # twice, and it moved not at all when the real geometry was changed.
+    hit2 = None
+    p = loc
+    for _ in range(8):
+        h, l2, nn, ff, oo, _mm = scene.ray_cast(deps, p + d * 1e-4, d)
+        if not h:
+            return None
+        if oo == o1 and ff == _f:
+            p = l2              # same polygon again: step past it and retry
+            continue
+        hit2, loc2, n2, _f2, o2 = h, l2, nn, ff, oo
+        break
     if not hit2:
-        return False
+        return None
     if (loc2 - loc).length > contest_window(d0):
-        return False
+        return None
     if n1.length > 1e-6 and n2.length > 1e-6:
         if abs(n1.normalized().dot(n2.normalized())) < NORMAL_ALIGN:
-            return False        # two surfaces meeting at an edge, not fighting
-    return True
+            return None         # two surfaces meeting at an edge, not fighting
+    # ...but NORMAL_ALIGN alone does not exclude corners, and that was wrong for
+    # years. A curved facade polygonised into 40 segments meets itself at ~9 deg
+    # corners, which sail through a 30 deg test, and a ray grazing one hits both
+    # faces microns apart. Those two faces are not fighting: they meet and
+    # diverge. In a GENUINE coplanar pair each face's centroid lies in the
+    # other's plane; at a corner it does not. Without this the metric is
+    # dominated by the polygon count of curved buildings.
+    tol = max(PLANE_TOL_MIN, contest_window(d0))
+    pa, ca = _face_plane(o1, _f)
+    pb, cb = _face_plane(o2, _f2)
+    if pa and pb:
+        if (abs(pa[0].dot(cb) - pa[1]) > tol
+                or abs(pb[0].dot(ca) - pb[1]) > tol):
+            return None
+    return ((_mat_at(o1, _f), _mat_at(o2, _f2)), (_obj_name(o1), _obj_name(o2)),
+            d0, loc, (loc2 - loc).length)
+
+
+def _face_plane(ob, fi):
+    """((world normal, offset), world centroid) for a hit face, or (None, None)."""
+    if ob is None or ob.type != "MESH":
+        return None, None
+    try:
+        p = ob.data.polygons[fi]
+    except (IndexError, AttributeError, ReferenceError):
+        return None, None
+    mw = ob.matrix_world
+    n = mw.to_3x3() @ p.normal
+    if n.length < 1e-9:
+        return None, None
+    n = n.normalized()
+    c = mw @ p.center
+    return (n, n.dot(c)), c
+
+
+def _obj_name(ob):
+    return ob.name if ob else "?"
+
+
+def _mat_at(ob, face_index):
+    """Material on a specific face of a hit object."""
+    if ob is None or ob.type != "MESH":
+        return "?"
+    me = ob.data
+    try:
+        idx = me.polygons[face_index].material_index
+        return me.materials[idx].name if me.materials and idx < len(me.materials) else "?"
+    except (IndexError, AttributeError, ReferenceError):
+        return "?"
 
 
 # ---------------------------------------------------------------------- main
@@ -242,6 +334,114 @@ total_px = RES_X * RES_Y
 report = {"poses": [], "resolution": [RES_X, RES_Y], "dolly_m": DOLLY_M}
 worst_pairs = {}
 sum_fight = 0
+
+
+def aim(eye, target):
+    d = (target - eye)
+    if d.length < 1e-6:
+        return None
+    d.normalize()
+    cam.location = eye
+    cam.rotation_euler = (math.pi / 2 - math.asin(max(-1.0, min(1.0, d.z))),
+                          0.0, math.atan2(d.y, d.x) - math.pi / 2)
+    bpy.context.view_layer.update()
+    return d
+
+
+if GRID:
+    # ---- material-blind sweep ----------------------------------------------
+    # The two-render method above can only see a fight when the WINNING material
+    # changes between frames, so two coplanar faces of the same material — a
+    # building wall against another building wall, a frame against a frame — are
+    # invisible to it no matter how hard they flicker. This mode ignores the
+    # renders entirely and ray-casts a fixed lattice of pixels, asking each one
+    # directly whether two near-parallel surfaces are inside the depth buffer's
+    # resolution there. Slower per pixel, but it cannot be fooled by materials.
+    mat_pairs, obj_pairs = {}, {}
+    dist_hist, gap_hist, hot = {}, {}, {}
+    sum_hit = sum_contested = 0
+
+    def _bucket(v, edges):
+        for e in edges:
+            if v < e:
+                return e
+        return None
+    for pi, (eye, target, label) in enumerate(poses):
+        if aim(eye, target) is None:
+            continue
+        xs = np.arange(0, RES_X, GRID)
+        ys = np.arange(0, RES_Y, GRID)
+        gx, gy = np.meshgrid(xs, ys)
+        gx, gy = gx.ravel(), gy.ravel()
+        rays = pixel_rays(cam, scene, gx, gy)
+        n_hit = n_con = 0
+        for org, rd in rays:
+            det = contest_detail(scene, deps, org, rd)
+            if det is None:
+                if scene.ray_cast(deps, org, rd)[0]:
+                    n_hit += 1
+                continue
+            n_hit += 1
+            n_con += 1
+            (m1, m2), (o1, o2), dist, loc, gap = det
+            mk = " <-> ".join(sorted((m1, m2)))
+            ok = " <-> ".join(sorted((o1, o2)))
+            mat_pairs[mk] = mat_pairs.get(mk, 0) + 1
+            obj_pairs[ok] = obj_pairs.get(ok, 0) + 1
+            # Distance and gap are what separate the two possible causes.
+            # Coincident geometry fights at ANY range and shows a sub-millimetre
+            # gap; sound geometry seen far away fights only past a few hundred
+            # metres with a gap of centimetres. They need opposite fixes, so
+            # never report one number without these.
+            db = _bucket(dist, (25, 50, 100, 200, 400, 800, 1e9))
+            dist_hist[db] = dist_hist.get(db, 0) + 1
+            gb = _bucket(gap, (0.001, 0.005, 0.02, 0.05, 0.15, 1e9))
+            gap_hist[gb] = gap_hist.get(gb, 0) + 1
+            cell = (round(loc.x / 10) * 10, round(loc.y / 10) * 10)
+            hot[cell] = hot.get(cell, 0) + 1
+        sum_hit += n_hit
+        sum_contested += n_con
+        pct = 100.0 * n_con / max(1, n_hit)
+        print(f"[grid] pose {pi} {label[:30]:<30} sampled {len(rays):5d}  "
+              f"hit {n_hit:5d}  contested {n_con:5d}  ({pct:5.2f} % of surface)")
+    pct = 100.0 * sum_contested / max(1, sum_hit)
+    print(f"\n[grid] {sum_contested} / {sum_hit} surface samples contested "
+          f"= {pct:.2f} % of visible surface is z-fighting")
+    print("\n[grid] by MATERIAL pair:")
+    for k, v in sorted(mat_pairs.items(), key=lambda kv: -kv[1])[:14]:
+        print(f"        {v:6d}  {100.0 * v / max(1, sum_contested):5.1f} %  {k}")
+    print("\n[grid] by OBJECT pair:")
+    for k, v in sorted(obj_pairs.items(), key=lambda kv: -kv[1])[:14]:
+        print(f"        {v:6d}  {100.0 * v / max(1, sum_contested):5.1f} %  {k}")
+    print("\n[grid] by DISTANCE from camera (m):")
+    for k in sorted(dist_hist):
+        lbl = "800+" if k > 1e8 else f"<{k:g}"
+        print(f"        {dist_hist[k]:6d}  "
+              f"{100.0 * dist_hist[k] / max(1, sum_contested):5.1f} %  {lbl}")
+    print("\n[grid] by SURFACE GAP (m) — sub-mm means coincident geometry, "
+          "cm means depth precision at range:")
+    for k in sorted(gap_hist):
+        lbl = "0.15+" if k > 1e8 else f"<{k:g}"
+        print(f"        {gap_hist[k]:6d}  "
+              f"{100.0 * gap_hist[k] / max(1, sum_contested):5.1f} %  {lbl}")
+    print("\n[grid] hottest 10 m cells (scene x, y):")
+    for k, v in sorted(hot.items(), key=lambda kv: -kv[1])[:10]:
+        print(f"        {v:6d}  at ({k[0]:+.0f}, {k[1]:+.0f})")
+    report.update({"mode": "grid", "grid_step": GRID,
+                   "samples_hit": sum_hit, "contested": sum_contested,
+                   "contested_pct": round(pct, 3),
+                   "material_pairs": dict(sorted(mat_pairs.items(),
+                                                 key=lambda kv: -kv[1])[:30]),
+                   "object_pairs": dict(sorted(obj_pairs.items(),
+                                               key=lambda kv: -kv[1])[:30])})
+    if JSON_OUT:
+        json.dump(report, open(JSON_OUT, "w"), indent=1)
+        print(f"\n[grid] json -> {os.path.abspath(JSON_OUT)}")
+    if GATE and pct > GRID_GATE_PCT:
+        print(f"[gate] FAILED: {pct:.2f} % > {GRID_GATE_PCT} %")
+        sys.exit(1)
+    print("[gate] " + ("all thresholds met" if pct <= GRID_GATE_PCT else "FAILED"))
+    sys.exit(0)
 
 for pi, (eye, target, label) in enumerate(poses):
     d = (target - eye)

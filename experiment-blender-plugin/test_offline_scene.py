@@ -48,6 +48,11 @@ def way(tags, pts, closed=False):
             "geometry": [{"lat": float(y), "lon": float(x)} for x, y in ring]}
 
 
+def node(tags, x, y):
+    return {"type": "node", "id": _next_id(), "lat": float(y), "lon": float(x),
+            "tags": dict(tags)}
+
+
 def rect(x0, y0, x1, y1):
     return [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
 
@@ -123,6 +128,29 @@ def elements():
     els.append(way({"building": "office", "building:levels": "22",
                     "name": "Tower One"},
                    rect(150, 130, 200, 185), closed=True))
+
+    # --- retail POIs, so shopfronts are actually in the offline target -------
+    # Shopfronts are placed FROM these (shopfronts.plan), so a fixture with no
+    # shop=/amenity= nodes builds zero shops and the whole ground-floor retail
+    # pass — the newest and largest surface in the scene — goes unrendered and
+    # unmeasured. Each node sits ~3 m off a street-facing facade, inside
+    # POI_MAX_D, on both sides of Grand Avenue so a driver pose sees a run of
+    # them. Names are here because the 3D lettering path only runs on named
+    # units, and diacritics exercise the glyph sanitiser.
+    SHOPS = (({"shop": "bakery", "name": "Pekarna Nova"}, -206, 17),
+             ({"amenity": "cafe", "name": "Kavarna Slavia"}, -164, 17),
+             ({"shop": "clothes", "name": "Moda Praha"}, -122, 17),
+             ({"shop": "books", "name": "Knihkupectvi"}, -80, 17),
+             ({"amenity": "restaurant", "name": "U Zlateho Tygra"}, 44, 17),
+             ({"shop": "greengrocer", "name": "Zelenina"}, 90, 17),
+             ({"shop": "butcher", "name": "Reznik"}, 136, 17),
+             ({"amenity": "pub", "name": "Pivnice"}, 182, 17),
+             ({"shop": "supermarket", "name": "Bily Motyl"}, -206, -17),
+             ({"amenity": "fast_food", "name": "Bageterie"}, -120, -17),
+             ({"shop": "florist", "name": "Kvetiny"}, -60, -17),
+             ({"shop": "jewelry", "name": "Klenoty"}, 44, -17))
+    for tags, x, y in SHOPS:
+        els.append(node(tags, x, y))
     return els
 
 
@@ -219,6 +247,13 @@ def main():
         assert scene.view_settings.view_transform in ("AgX", "Filmic")
         sky = [n for n in scene.world.node_tree.nodes if n.type == "TEX_SKY"]
         assert sky, "no sky texture"
+
+    # ground-floor retail actually built. Asserted because the fixture carried
+    # no shop POIs until now, so `shops: 0` looked like a pass for months while
+    # the entire shopfront pass was absent from the offline target.
+    assert counts["shops"] > 0, "no shopfronts built from the fixture POIs"
+    assert nverts("Shopfronts") > 500, nverts("Shopfronts")
+    assert counts.get("shop_signs", 0) > 0, "no 3D shop lettering"
 
     # edge bevel reached the road objects
     assert any(m.type == "BEVEL" for m in obj("Roads").modifiers), "no bevel"

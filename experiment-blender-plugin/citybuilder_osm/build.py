@@ -33,8 +33,41 @@ ROAD_SINK = 0.18       # conformed ground sits this far UNDER the carriageway.
                        # runs to −0.35, so the sink stays hidden.
 BUILDING_INSET = 0.02  # footprints pulled in so a party wall shared by two OSM
                        # buildings cannot render as two coplanar faces (F11)
-PLAZA_H = 0.14         # paver slab above the ground it stands on
-PLAZA_MAX_TILT = 0.8   # ... but never more than this above its mean ground
+# One flat inset does NOT separate a building:part from the outline it belongs
+# to. OSM parts routinely reuse the outline's exact footprint for the lower
+# storeys, and pulling BOTH in by the same 2 cm leaves them exactly where they
+# started relative to each other — measured on Prague r=500, 1215 wall pairs sit
+# under 1 mm apart, and unlike the 4 cm party walls those fight at EVERY
+# distance, including five metres in front of the camera. A part therefore sits
+# deeper than its outline...
+PART_INSET = 0.05
+# ...and every footprint takes a deterministic sub-centimetre nudge on top, so
+# no two footprints can share a wall plane whatever their relationship: a
+# duplicate outline, a part against another part, or a part against its own
+# outline. Continuous rather than stepped, because N discrete buckets means a
+# 1-in-N chance any given pair lands on the same one. Keyed on the OSM id so
+# rebuilds are identical. Same idea AREA_LIFT_STEP uses for stacked areas.
+# Deliberately SMALL. Its only job is to break exact ties; PART_INSET already
+# does the heavy separation. At 24 mm it pushed party-wall gaps to 4-9 cm, and a
+# full-height 9 cm slot between two terraced buildings is something you can SEE
+# from the street — trading an invisible defect for a visible one.
+INSET_JITTER = 0.008
+MIN_FOOTPRINT_M2 = 0.5  # an inset that eats the whole ring is backed off
+BASE_SINK_MAX = 3.0     # deepest a wall follows its own falling ground
+PLAZA_H = 0.10         # paving stands this far above the ground it covers,
+                       # everywhere, because it is DRAPED. Deliberately NOT a
+                       # kerb height: a road's own footway top is exactly
+                       # profile.CURB_H (0.16) above its carriageway, so 0.14
+                       # put the two surfaces 2 cm apart wherever a square met a
+                       # street — inside the 3 cm the depth buffer cannot
+                       # resolve, i.e. flicker. 0.10 keeps 6 cm from the footway
+                       # above and 10 cm from the carriageway below.
+PLAZA_KERB_W = 0.4     # kerb stones banding the outer edge of a square
+PLAZA_KERB_DROP = 0.45 # kerb face continues this far under the ground beside it
+PLAZA_STEP = 2.5       # kerb stations (m): the edge follows the same relief
+KERB_PROBE = 0.6       # how far past a kerb face to look for more paving
+PLAZA_CUT_EDGE = 0.6   # a square's cut follows a street's kerb to this (m)
+PLAZA_ROAD_CLEAR = 0.8  # ... and stops this far outside the street's frame
 AREA_LIFT = {"grass": 0.05, "park": 0.07, "sand": 0.09, "forest": 0.11}
 AREA_LIFT_DEFAULT = 0.05
 AREA_LIFT_STEP = 0.006  # per-polygon nudge: overlapping same-kind areas (two
@@ -45,6 +78,7 @@ AREA_FINE_EDGE = 1.5    # ... and to this along the kerb line when cutting
 AREA_MASK_ROUNDS = 6
 AREA_TRI_CAP = 24000    # runaway guard for one polygon
 PAVE_MARGIN = 0.2       # slack added to the road footprint mask
+AT_GRADE_CLEAR = 1.2    # a bridge deck within this of the ground IS the ground
 VIEW_NEAR = 0.4         # near clip: 0.1 m destroys depth precision at city scale
 # Classes a plaza polygon simply IS: in an old town the square and the footways
 # crossing it are the same physical pavement, tagged twice. Drawing both stacks
@@ -69,6 +103,43 @@ SURFACE_EXPORT = {
     "unclassified": "asphalt-worn", "living_street": "pavers", "pedestrian": "pavers",
     "service": "asphalt-worn", "footway": "pavers", "cycleway": "asphalt-new",
 }
+
+
+# ---- footprint inset ---------------------------------------------------------
+# THE single source of truth for how far a building's ring is pulled in. The
+# wall mesh and the shopfront planner both inset the same footprint, and if they
+# disagree by so much as a millimetre every shopfront in the city stands off its
+# own facade. Never inset a building ring anywhere else.
+
+def building_inset(b):
+    """Metres this footprint is pulled in before its walls are built."""
+    d = BUILDING_INSET + (PART_INSET if b.get("part") else 0.0)
+    key = b.get("id")
+    try:
+        j = geom.hash01(int(key) & 0xFFFFFF)
+    except (TypeError, ValueError):
+        j = geom.hash01s(str(key))
+    return d + j * INSET_JITTER
+
+
+def inset_ring(b):
+    """The footprint as it will actually be built, or None if it cannot be.
+
+    Backs the inset off rather than failing outright: a 7 cm pull-in can invert
+    a one-metre light-well, and a collapsed ring would drop the whole building.
+    """
+    ring = b.get("ring") or ()
+    if len(ring) < 3:
+        return None
+    d = building_inset(b)
+    for scale in (1.0, 0.5, 0.25, 0.0):
+        try:
+            r = ring if scale == 0.0 else geom.offset_ring(ring, -d * scale)
+        except Exception:
+            continue
+        if len(r) >= 3 and abs(geom.ring_area_m2(r)) >= MIN_FOOTPRINT_M2:
+            return r
+    return None
 
 
 # ---- collections / clear -----------------------------------------------------
@@ -277,6 +348,51 @@ def plaza_index(areas):
     return inside
 
 
+DRAPED_KINDS = ("plaza", "park", "grass", "forest", "sand")
+
+
+def draped_cover(areas, kinds=DRAPED_KINDS):
+    """(x, y) -> (m2, index) of the SMALLEST draped polygon covering the point,
+    or (inf, -1) if none does.
+
+    Two ground polygons over one spot is the norm in OSM: a garden inside a
+    square, a square inside a park, a pedestrian street tagged twice as both.
+    Draped within centimetres of each other they z-fight, so exactly ONE has to
+    win — and the smaller polygon is the more specific feature, so it does (ties
+    broken by index, so the choice is deterministic). Every draped pass asks
+    this same question, which is what makes the answer consistent without
+    anyone having to track the order things are built in.
+    """
+    grid = geom.SpatialGrid(cell=48.0)
+    n = 0
+    for i, a in enumerate(areas):
+        if a.get("kind") not in kinds:
+            continue
+        ring = a.get("ring") or ()
+        if len(ring) < 3:
+            continue
+        xs = [p[0] for p in ring]
+        ys = [p[1] for p in ring]
+        grid.insert(min(xs), min(ys), max(xs), max(ys),
+                    ((abs(geom.ring_area_m2(ring)), i), ring,
+                     a.get("holes") or ()))
+        n += 1
+    if not n:
+        return lambda x, y: (float("inf"), -1)
+
+    def cover(x, y):
+        best = (float("inf"), -1)
+        for key, ring, holes in grid.query(x, y):
+            if key >= best:
+                continue
+            if (vegetation._in_ring((x, y), ring)
+                    and not any(vegetation._in_ring((x, y), h) for h in holes)):
+                best = key
+        return best
+
+    return cover
+
+
 def _absorbed_by_plaza(pts, in_plaza):
     """Is this whole centreline inside a plaza? (start, middle and end tested)"""
     if len(pts) < 2:
@@ -285,11 +401,45 @@ def _absorbed_by_plaza(pts, in_plaza):
     return all(in_plaza(p[0], p[1]) for p in probes)
 
 
-def pavement_mask(segs, juncs, framed=True, margin=PAVE_MARGIN):
+def _at_grade_runs(seg, ground_of, clear=AT_GRADE_CLEAR):
+    """The stretches of a bridge segment whose deck is riding the ground.
+
+    Bridges are kept out of terrain conforming and out of the pavement mask
+    because the ground under a deck is real ground — true where the deck is in
+    the air, wrong where it lies on the ground, and both happen on one span:
+    every real bridge ramps down to grade at its abutments, and a short
+    `bridge=yes` way (a culvert slab, a courtyard ramp) never leaves the ground
+    at all (see elevation.MIN_LIFT_SPAN_M). Left unconformed, natural relief
+    pokes straight up through those stretches of carriageway.
+
+    Returns [(pts, elev)] runs of >= 2 consecutive stations within `clear` of
+    the natural ground, so only the genuinely raised part is skipped.
+    """
+    pts = seg.get("pts") or []
+    elev = seg.get("elev") or []
+    if len(pts) < 2 or len(elev) != len(pts):
+        return []
+    runs = []
+    cur_p, cur_e = [], []
+    for p, e in zip(pts, elev):
+        if e - float(ground_of(p[0], p[1])) <= clear:
+            cur_p.append(p)
+            cur_e.append(e)
+            continue
+        if len(cur_p) >= 2:
+            runs.append((cur_p, cur_e))
+        cur_p, cur_e = [], []
+    if len(cur_p) >= 2:
+        runs.append((cur_p, cur_e))
+    return runs
+
+
+def pavement_mask(segs, juncs, framed=True, margin=PAVE_MARGIN, at_grade=()):
     """(x, y) -> True under finished road surface: carriageway + reveal + curb
     + verge + footpath for every ribbon, plus each junction pad and its corner
-    bands. Bridges are excluded — their deck is in the air, the ground below it
-    is real ground.
+    bands. A raised bridge deck is excluded — the ground below it is real
+    ground — but the stretches where a deck rides the ground are included, via
+    `at_grade` [(seg, pts)] from _at_grade_runs.
 
     Two things use it. Draped areas get cut out of it (OSM parks and greens
     routinely run to the road centreline, and lifted a few cm over the
@@ -299,9 +449,10 @@ def pavement_mask(segs, juncs, framed=True, margin=PAVE_MARGIN):
     """
     grid = geom.SpatialGrid(cell=24.0)
     n = 0
-    for s in segs:
-        pts = s.get("pts") or ()
-        if len(pts) < 2 or s.get("bridge"):
+    ribbons = [(s, s.get("pts") or ()) for s in segs if not s.get("bridge")]
+    ribbons += list(at_grade)
+    for s, pts in ribbons:
+        if len(pts) < 2:
             continue
         r = margin + profile.frame_half(
             s["width"], s.get("cls"), s.get("surface"), framed=framed,
@@ -310,17 +461,23 @@ def pavement_mask(segs, juncs, framed=True, margin=PAVE_MARGIN):
             grid.insert_segment(pts[i], pts[i + 1], (pts[i], pts[i + 1], r),
                                 pad=r)
             n += 1
+    # A pad is a STAR of arm mouths, so mask it as one: centre-to-mouth
+    # corridors at each arm's own frame width, plus a core disc. It used to be a
+    # single disc out to the pad's furthest corner — on a consolidated junction
+    # with 20 m arms that is a 20 m circle of "pavement" where a few metres of
+    # pad exist, which cut craters of bare ground out of everything draped
+    # nearby (greenery, and now the paving of a square).
     for j in juncs:
-        cx, cy = j["center"]
-        r = 0.0
+        c = tuple(j["center"])
+        core = 0.0
         for a in j.get("arms") or ():
-            fh = profile.frame_half(a["width"], a.get("cls"), framed=framed)
-            d = math.hypot(a["p"][0] - cx, a["p"][1] - cy)
-            r = max(r, math.hypot(d, fh))   # the pad's outermost corner point
-        if r > 0.0:
-            c = (cx, cy)
-            grid.insert_segment(c, c, (c, c, r + margin), pad=r + margin)
+            r = margin + profile.frame_half(a["width"], a.get("cls"),
+                                            framed=framed)
+            grid.insert_segment(c, tuple(a["p"]), (c, tuple(a["p"]), r), pad=r)
+            core = max(core, r)
             n += 1
+        if core > 0.0:
+            grid.insert_segment(c, c, (c, c, core), pad=core)
     if not n:
         return lambda x, y: False
 
@@ -426,6 +583,91 @@ def _subdivided_area(ring, holes, z_of, max_edge=AREA_MAX_EDGE,
         x, y = verts[old]
         verts3[new] = (x, y, z_of(x, y))
     return verts3, out_tris
+
+
+def _append_tris(md, verts3, tris, mat, uv=True):
+    """Append draped triangles carrying planar XY UVs in WORLD METRES.
+
+    Metres are the convention everywhere in this build (matlib divides UVs by
+    each material's real texture size), and a ground surface has no other
+    sensible parametrisation. Without UVs a UV-mapped material samples a single
+    texel and renders as flat colour — the reason a plaza used to read as a
+    featureless brown slab while the cobbles beside it were sharp.
+    """
+    if not tris:
+        return
+    if md["uvs"] is None:
+        md["uvs"] = [None] * len(md["faces"])
+    base = len(md["verts"])
+    md["verts"].extend(verts3)
+    for t in tris:
+        md["faces"].append([base + t[0], base + t[1], base + t[2]])
+        md["mats"].append(mat)
+        md["uvs"].append([(verts3[i][0], verts3[i][1]) for i in t]
+                         if uv else None)
+
+
+def _plaza_kerb(md, ring, holes, top_of, ground_of, drop=PLAZA_KERB_DROP,
+                step=PLAZA_STEP, skip=None, gone=None):
+    """The visible edge of a square: a kerb face around its whole perimeter.
+
+    Runs from the paving surface down to `drop` BELOW the ground beside it, so
+    the pavement can never be seen to end in a paper-thin sheet and no gap can
+    open where the terrain falls away from the polygon. Stationed every `step`
+    metres so the edge follows the same relief the paving does, and UV'd in
+    metres (u along the kerb, v = height) so the stone resolves.
+
+    `skip(x, y)` suppresses a kerb where the ground just outside is more paving
+    at the same height — two OSM squares that abut would otherwise each raise a
+    kerb along the shared line, two coplanar faces back to back (z-fighting)
+    and a kerb standing in the middle of what is really one continuous surface.
+    `gone(x, y)` suppresses it where the paving just INSIDE was cut away (a
+    street running along the rim), so no kerb is left standing on its own.
+    """
+    if md["uvs"] is None:
+        md["uvs"] = [None] * len(md["faces"])
+    loops = []
+    outer = geom.dedupe_ring(ring)
+    if len(outer) >= 3:      # outer ring CCW: face order below then points out
+        loops.append(outer if geom.ring_area_signed(outer) >= 0
+                     else list(reversed(outer)))
+    for h in holes or ():    # ... and hole rings CW, so they face the void too
+        h = geom.dedupe_ring(h)
+        if len(h) >= 3:
+            loops.append(list(reversed(h)) if geom.ring_area_signed(h) > 0 else h)
+    for loop in loops:
+        pts, _extra = geom.densify_polyline(list(loop) + [loop[0]], step)
+        n = len(pts) - 1     # the closing point repeats pts[0]
+        if n < 3:
+            continue
+        base = len(md["verts"])
+        for x, y in pts[:n]:
+            md["verts"].append((x, y, float(ground_of(x, y)) - drop))
+        for x, y in pts[:n]:
+            md["verts"].append((x, y, float(top_of(x, y))))
+        u = 0.0
+        for i in range(n):
+            j = (i + 1) % n
+            seg = math.hypot(pts[j][0] - pts[i][0], pts[j][1] - pts[i][1])
+            if (skip is not None or gone is not None) and seg > 1e-9:
+                # probe either side of the face, along its own outward normal
+                mx = (pts[i][0] + pts[j][0]) / 2.0
+                my = (pts[i][1] + pts[j][1]) / 2.0
+                nx = (pts[j][1] - pts[i][1]) / seg
+                ny = -(pts[j][0] - pts[i][0]) / seg
+                out = (mx + nx * KERB_PROBE, my + ny * KERB_PROBE)
+                inn = (mx - nx * KERB_PROBE, my - ny * KERB_PROBE)
+                if ((skip is not None and skip(*out))
+                        or (gone is not None and gone(*inn))):
+                    u += seg
+                    continue
+            md["faces"].append([base + i, base + j, base + n + j, base + n + i])
+            md["mats"].append("curb")
+            zb0, zb1 = md["verts"][base + i][2], md["verts"][base + j][2]
+            zt0, zt1 = md["verts"][base + n + i][2], md["verts"][base + n + j][2]
+            md["uvs"].append([(u, zb0), (u + seg, zb1),
+                              (u + seg, zt1), (u, zt0)])
+            u += seg
 
 
 def _rail_meshdata(rails, field):
@@ -643,7 +885,9 @@ def build_scene(context, graph, params, progress=None):
         params["terrain_mode"], radius, water_areas, seed=params.get("seed", 0),
         center_lat=graph["center"].get("lat"), center_lon=graph["center"].get("lon"))
     tick(12, "corridor solve")
-    solve = elevation.solve(graph["roads"], field)
+    # water_areas: a bridgehead over water has nothing to land on, so it keeps
+    # its deck up; anywhere else a dangling deck is brought down to the ground
+    solve = elevation.solve(graph["roads"], field, water_areas=water_areas)
     tick(20, "road network")
     framed = params.get("framed", True)
     network = roadnet.build_network(graph["roads"], solve, framed=framed)
@@ -655,6 +899,17 @@ def build_scene(context, graph, params, progress=None):
     tick(28, "terrain")
     corridors = [{"pts": s["pts"], "elev": s["elev"], "half": s["width"] / 2, "pave": 4.0}
                  for s in segs if not s["bridge"] and not s["internal"] and len(s["pts"]) >= 2]
+    # a bridge is only "in the air" where it actually is: conform the ground to
+    # the stretches whose deck rides it (abutment ramps, short at-grade spans)
+    at_grade = []
+    for s in segs:
+        if not s["bridge"] or s["internal"]:
+            continue
+        for run_pts, run_elev in _at_grade_runs(s, field.sample):
+            at_grade.append((s, run_pts))
+            corridors.append({"pts": run_pts, "elev": run_elev,
+                              "half": s["width"] / 2, "pave": 4.0})
+    counts["bridge_at_grade_runs"] = len(at_grade)
     # junction pads are wider than any of their arms' corridors — flatten (and
     # sink) the ground under each one too, or the terrain grid pokes up through
     # the pad between the mouths
@@ -671,14 +926,18 @@ def build_scene(context, graph, params, progress=None):
     ter_md = terrain.build_terrain(field, radius, corridors,
                                    params.get("quality", "med"), sink=ROAD_SINK)
     meshdata_to_object("Terrain", ter_md, subs["Ground"])
-    # ground height as the terrain MESH sees it (sink included) — areas, props
-    # and greenery use this so nothing pokes through the conformed ground
+    # The ground as the CAMERA sees it: the grid that was just built, not the
+    # continuous field it was sampled from. Beside a road corridor the two
+    # differ by decimetres at low quality, which is enough for a draped surface
+    # to hover over the visible ground here and sink into it there. Everything
+    # that must lie ON the ground rides this.
+    mesh_z = terrain.make_mesh_sampler(ter_md, radius, params.get("quality", "med"))
+    # ground height as the conformed FIELD sees it (sink included)
     conformed_z = terrain.make_conform_sampler(field, corridors, sink=ROAD_SINK)
     # ... and the same field at PAVEMENT level (no sink), for solids that must
     # stand on the road surface rather than on the terrain beside it
     paved_z = terrain.make_conform_sampler(field, corridors)
     # footprint of everything paved: areas get cut out of it, verges rejected
-    paved_at = pavement_mask(segs, juncs, framed=framed)
     in_plaza = plaza_index(graph["areas"])
 
     # segments a plaza polygon already paves — see PLAZA_ABSORBS
@@ -687,16 +946,43 @@ def build_scene(context, graph, params, progress=None):
                 and _absorbed_by_plaza(s["pts"], in_plaza)}
     counts["plaza_absorbed"] = len(absorbed)
 
+    # Footprint of everything paved, built from the ribbons and pads that are
+    # ACTUALLY DRAWN. An absorbed footway contributes no geometry, so counting
+    # it as pavement lifted a square's paving to the height of a street that is
+    # not there — half a metre of nothing under the stones.
+    drawn_segs = [s for s in segs if s["road_idx"] not in absorbed]
+    drawn_juncs = [j for j in juncs
+                   if not (j.get("arms")
+                           and all(a["seg_idx"] in absorbed for a in j["arms"]))]
+    paved_at = pavement_mask(drawn_segs, drawn_juncs, framed=framed,
+                             at_grade=at_grade)
+    # A square's paving keeps a little further back than greenery does. A road
+    # frame's outer edge is not flat: the footway drops off toward the terrain,
+    # so a surface ending exactly at the frame line grazes it somewhere along
+    # that fall — which is a z-fight, not a seam.
+    paved_wide = pavement_mask(drawn_segs, drawn_juncs, framed=framed,
+                               at_grade=at_grade, margin=PLAZA_ROAD_CLEAR)
+
+    def surface_z(x, y):
+        """Top of the finished surface at (x, y): the ground the camera sees, or
+        the road surface where that is higher.
+
+        Both terms are continuous — the road one blends back to the terrain over
+        the conform's 14 m shoulder — so a sheet draped on this has no steps in
+        it. Restricting the road term to the pavement footprint instead (so it
+        only lifts where road geometry exists) sounds tighter and is worse: it
+        puts a hard edge in the middle of the paving, and a 0.6 m cliff with no
+        side face is far more visible than the gentle rise it replaced.
+        """
+        return max(mesh_z(x, y), paved_z(x, y))
+
     # 3. junction pads (skipped where every arm is plaza-paved already)
     tick(38, "junctions")
     jm = geom.new_meshdata()
     n_j = 0
     use_kit = params.get("junction_kit", True)
     fam_counts = {}
-    for j in juncs:
-        arms = j.get("arms") or ()
-        if arms and all(a["seg_idx"] in absorbed for a in arms):
-            continue
+    for j in drawn_juncs:
         geom.merge_meshdata(jm, junctions.build_junction(j, kit=use_kit))
         fam = junction_kit.family_of(j)
         fam_counts[fam] = fam_counts.get(fam, 0) + 1
@@ -762,6 +1048,79 @@ def build_scene(context, graph, params, progress=None):
     area_md = geom.new_meshdata()
     water_md = geom.new_meshdata()
     n_cut = 0
+
+    # 5a. squares. Every draped polygon — square or greenery — is cut wherever a
+    # SMALLER one covers it (see draped_cover), so overlapping ground polygons
+    # produce one surface instead of two coplanar ones.
+    cover = draped_cover(graph["areas"])
+    # Refine draped surfaces to HALF the ground grid's cell. Their vertices sit
+    # an exact lift above the ground, but between vertices a flat triangle
+    # cannot follow a bend in the terrain: a 16 m paving triangle over a 10 m
+    # ground cell let a ridge in the ground rise through the paving (13 coplanar
+    # samples in the audit). Bracketing every ground vertex removes it.
+    ground_edge = min(AREA_MAX_EDGE,
+                      0.5 * terrain._cell_for(params.get("quality", "med")))
+    n_laid = 0
+    for ai, a in enumerate(graph["areas"]):
+        if a["kind"] != "plaza" or len(a.get("ring") or ()) < 3:
+            continue
+        ring = a["ring"]
+        holes = list(a.get("holes", []))
+        me = (abs(geom.ring_area_m2(ring)), ai)
+
+        def cut(x, y, _me=me):
+            # A square yields to any street that is actually built across it.
+            # It cannot simply cover one: a carriageway is crowned and banked,
+            # so its finished surface rises up to ~0.2 m above the elevation the
+            # paving reads, and the two then fight for pixels (the audit found
+            # 79 coplanar samples and 630 within 5 cm where squares lay over
+            # streets). Yielding also reads better — a square meets a street at
+            # a kerb, it does not swallow it.
+            return paved_wide(x, y) or cover(x, y) < _me
+
+        def top_of(x, y):
+            # One kerb above the ground the camera sees — nothing else. The
+            # square yields to built streets (see `cut`), so it never has to
+            # reach up to a carriageway, and riding the ground alone keeps the
+            # sheet smooth: the road conform is only C0 where two corridors of
+            # different heights meet, and a surface that followed it put a 0.7 m
+            # cliff through the paving as soon as the triangles got small enough
+            # to show it.
+            return mesh_z(x, y) + PLAZA_H
+
+        def kerb_foot(x, y):
+            return min(mesh_z(x, y), conformed_z(x, y))
+
+        try:
+            # kerb stones round the edge, pavers inside — a real square changes
+            # material at its rim, and the band is what makes the edge read as
+            # an edge from street level
+            band = None
+            try:
+                b = geom.offset_ring(ring, -PLAZA_KERB_W)
+                if len(b) >= 3 and abs(geom.ring_area_m2(b)) >= MIN_FOOTPRINT_M2:
+                    band = b
+            except Exception:
+                band = None          # concave sliver: plain paving is fine
+            if band is not None:
+                v_b, t_b = _subdivided_area(ring, [band] + holes, top_of,
+                                            max_edge=ground_edge, masked=cut,
+                                            fine_edge=PLAZA_CUT_EDGE)
+                _append_tris(area_md, v_b, t_b, "curb")
+            verts3, tris = _subdivided_area(band if band else ring, holes,
+                                            top_of, max_edge=ground_edge,
+                                            masked=cut,
+                                            fine_edge=PLAZA_CUT_EDGE)
+            _append_tris(area_md, verts3, tris, AREA_MAT.get("plaza", "paver"))
+            # no kerb where the neighbour is another square's paving, and none
+            # where the paving behind it was cut away for a street
+            _plaza_kerb(area_md, ring, holes, top_of, kerb_foot,
+                        skip=in_plaza, gone=cut)
+        except Exception:
+            continue                  # one bad ring never kills the build
+        n_laid += 1
+    counts["plazas_paved"] = n_laid
+
     for ai, a in enumerate(graph["areas"]):
         kind = a["kind"]
         try:
@@ -773,41 +1132,29 @@ def build_scene(context, graph, params, progress=None):
                                                 rounds=0)
                 target, mat = water_md, "water"
             elif kind == "plaza":
-                # ride the ground the plaza actually stands on: an absolute
-                # 0.0 base floated (or buried) the slab on any relief, and sat
-                # coplanar with flat terrain. paved_z (no road sink) keeps the
-                # slab a clear PLAZA_H above any pedestrian street it swallows
-                # — in an old town the plaza polygon routinely covers them.
-                ring = a["ring"]
-                zs = [paved_z(x, y) for x, y in ring]
-                mean = sum(zs) / len(zs)
-                # a flat slab on the MEAN ground dips below the road at the
-                # high end; sit it on the highest ground it covers (capped, so
-                # one outlier vertex can't stilt the whole square into the air)
-                top = min(max(zs), mean + PLAZA_MAX_TILT) + PLAZA_H
-                geom.add_prism(area_md, ring, min(zs) - 1.2, top, "curb",
-                               mat_top="paver", holes=a.get("holes", []))
-                continue
+                continue              # laid in step 5a, before this loop
             else:
                 # distinct lift per kind, plus a per-polygon nudge so two
                 # overlapping polygons of the SAME kind aren't coplanar either
                 z_off = (AREA_LIFT.get(kind, AREA_LIFT_DEFAULT)
                          + (ai % 5) * AREA_LIFT_STEP)
+                me = (abs(geom.ring_area_m2(a["ring"])), ai)
                 verts3, tris = _subdivided_area(
                     a["ring"], a.get("holes", []),
-                    lambda x, y, zo=z_off: conformed_z(x, y) + zo,
-                    masked=paved_at)
+                    lambda x, y, zo=z_off: mesh_z(x, y) + zo,
+                    max_edge=ground_edge,
+                    # under finished pavement, or under a smaller ground polygon
+                    # (a garden inside a square keeps its grass; the square is
+                    # cut there, and vice versa) — see draped_cover
+                    masked=lambda x, y, _me=me: (paved_at(x, y)
+                                                 or cover(x, y) < _me))
                 target, mat = area_md, AREA_MAT.get(kind, "grass")
                 if not tris:
                     n_cut += 1
                     continue  # entirely under the road
         except Exception:
             continue  # one bad ring never kills the build
-        base = len(target["verts"])
-        target["verts"].extend(verts3)
-        for t in tris:
-            target["faces"].append([base + t[0], base + t[1], base + t[2]])
-            target["mats"].append(mat)
+        _append_tris(target, verts3, tris, mat)
     counts["areas"] = len(graph["areas"])
     counts["areas_fully_paved"] = n_cut
     meshdata_to_object("Areas", area_md, subs["Areas"])
@@ -821,33 +1168,58 @@ def build_scene(context, graph, params, progress=None):
     rec_ctx = {"region": region, "climate": climate,
                "zone_at": veg_ctx["zone_at"]}
     n_b = n_spires = 0
+    # Footprints that actually became walls, by index. Ground-floor retail is
+    # gated on this below: a shop unit whose host was skipped for ANY reason is
+    # a shopfront standing in open grass with no back, which is exactly what
+    # part-covered outlines used to produce (52 of 1128 units in Prague r=500).
+    built_blds = set()
+    base_of_bld = {}
     if params.get("do_buildings", True):
         pier_md = geom.new_meshdata()
         merged = geom.new_meshdata()
         skip_outlines = _part_covered_outlines(graph["buildings"])
-        for b in graph["buildings"]:
+        for bi, b in enumerate(graph["buildings"]):
             if id(b) in skip_outlines:
                 continue
             cx = sum(p[0] for p in b["ring"]) / len(b["ring"])
             cy = sum(p[1] for p in b["ring"]) / len(b["ring"])
+            sink = roofs.BASE_SINK
             if _water_fraction(b["ring"], water_areas) >= 0.5:
                 base_z = 0.0
                 _pier_prism(pier_md, b["ring"])
             else:
-                base_z = field.sample(cx, cy)
+                # Seat the building on the HIGHEST ground its footprint touches,
+                # at pavement level — not on a single centroid sample. A
+                # centroid seat leaves the uphill facade standing below the
+                # surrounding surface, which is the other half of why
+                # ground-floor shopfronts ended up behind paving: draping the
+                # plaza fixed 47 of Prague's 77 buried units, the remaining 30
+                # (up to 0.89 m) were buildings sunk into their own slope.
+                # Walls then sink far enough to bridge the fall across the
+                # footprint, so nothing floats on the downhill side.
+                gz = [surface_z(x, y) for x, y in b["ring"]]
+                base_z = max(gz)
+                if any(in_plaza(x, y) for x, y in b["ring"]):
+                    base_z += PLAZA_H    # flush with the square's paving
+                sink = min(max(roofs.BASE_SINK, max(gz) - min(gz) + 0.25),
+                           BASE_SINK_MAX)
+            # Terraced neighbours share a party wall in OSM — both footprints
+            # run along the same line, so both emit a wall face there and the
+            # two are coplanar, back to back. building_inset() pulls each one
+            # in by its own distance so no two ever land on the same plane.
+            ring = inset_ring(b)
+            if ring is None:
+                continue
             try:
                 b["look"] = recognizer.recognize(b, rec_ctx)
-                # Terraced neighbours share a party wall in OSM — both
-                # footprints run along the same line, so both emit a wall face
-                # there and the two are coplanar, back to back. That was 846 of
-                # 1856 contested pixels in test_flicker.py, the largest single
-                # source in the scene. Pulling every footprint in by
-                # BUILDING_INSET leaves a 4 cm cavity between neighbours:
-                # invisible at any distance, impossible to z-fight.
-                b = {**b, "ring": geom.offset_ring(b["ring"], -BUILDING_INSET)}
-                bmd = roofs.build_building(b, base_z)
+                b = {**b, "ring": ring}
+                bmd = roofs.build_building(b, base_z, sink=sink)
             except Exception:
                 continue
+            if not (bmd and bmd["faces"]):
+                continue
+            built_blds.add(bi)
+            base_of_bld[bi] = base_z
             # named/large churches get a tower + spire + cross (§3.5)
             if (b.get("kind") == "church" and not b.get("part")
                     and (b.get("name") or geom.ring_area_m2(b["ring"]) >= 200)):
@@ -920,10 +1292,10 @@ def build_scene(context, graph, params, progress=None):
             try:
                 if s["kind"] == "water_tower":
                     smd = landmarks_gen.build_water_tower(
-                        (x, y), conformed_z(x, y), s.get("height"))
+                        (x, y), mesh_z(x, y), s.get("height"))
                 else:
                     smd = landmarks_gen.build_chimney(
-                        (x, y), conformed_z(x, y), s.get("height"))
+                        (x, y), mesh_z(x, y), s.get("height"))
             except Exception:
                 continue
             if smd["faces"]:
@@ -938,28 +1310,33 @@ def build_scene(context, graph, params, progress=None):
     # lands where the city actually has retail instead of on every street.
     tick(88, "shopfronts")
     counts["shops"] = 0
-    if params.get("do_shops", True):
-        # Walls are built from rings pulled in by BUILDING_INSET, so plan the
-        # shopfronts on those SAME inset rings — otherwise every unit sits
-        # BUILDING_INSET proud of the facade it belongs to.
-        inset = [{**b, "ring": geom.offset_ring(b["ring"], -BUILDING_INSET)}
-                 if len(b.get("ring") or ()) >= 3 else b
-                 for b in graph["buildings"]]
+    counts["shops_orphaned"] = 0
+    if params.get("do_shops", True) and built_blds:
+        # Walls are built from inset_ring(), so plan the shopfronts on those
+        # SAME rings — otherwise every unit stands off the facade it belongs to.
+        # Buildings that produced no wall are marked no_shopfront rather than
+        # dropped, because a unit's "bld" is an INDEX into this list and
+        # removing entries would silently reattach every shop to a neighbour.
+        inset = []
+        for bi, b in enumerate(graph["buildings"]):
+            ring = inset_ring(b) if bi in built_blds else None
+            inset.append({**b, "ring": ring} if ring is not None
+                         else {**b, "no_shopfront": True})
         try:
             units = shopfronts.plan(inset, graph["roads"], graph.get("pois") or [])
         except Exception as exc:
             print(f"[citybuilder] shopfront planning failed: {exc}")
             units = []
+        # belt and braces: the planner must never hand back a unit on a
+        # building that was not built, whatever future tiers get added to it
+        kept = [u for u in units if u["bld"] in built_blds]
+        counts["shops_orphaned"] = len(units) - len(kept)
+        units = kept
         if units:
-            base_of = {}
-            for u in units:
-                bi = u["bld"]
-                if bi not in base_of:
-                    ring = graph["buildings"][bi]["ring"]
-                    cx = sum(p[0] for p in ring) / len(ring)
-                    cy = sum(p[1] for p in ring) / len(ring)
-                    base_of[bi] = field.sample(cx, cy)
-            base_fn = lambda bi: base_of.get(bi, 0.0)   # noqa: E731
+            # the SAME base the walls used, not a fresh terrain sample: an
+            # over-water building's walls stand at 0.0 while field.sample()
+            # there returns the riverbed, which floated its shops
+            base_fn = lambda bi: base_of_bld.get(bi, 0.0)   # noqa: E731
             smd = shopfronts.build_units(units, inset, base_fn)
             if smd["faces"]:
                 meshdata_to_object("Shopfronts", smd, subs["Buildings"])
@@ -985,8 +1362,16 @@ def build_scene(context, graph, params, progress=None):
                     return geom.lerp(seg["elev"][i - 1], seg["elev"][i], t)
             return seg["elev"][-1]
 
+        def prop_ground(x, y):
+            """Ground a prop stands on. Inside a square that is the PAVING, not
+            the terrain under it — otherwise every bin, bollard and lamp on a
+            plaza is planted PLAZA_H deep in its own pavement."""
+            if in_plaza(x, y):
+                return surface_z(x, y) + PLAZA_H
+            return mesh_z(x, y)
+
         placements = props_gen.place_props(
-            graph, network, road_z, field.sample,
+            graph, network, road_z, prop_ground,
             {"props": params.get("do_props", True), "trees": params.get("do_trees", True)})
         # 3 species picked by hash for surveyed OSM trees (Phase 2 variety)
         for p in placements:
@@ -996,7 +1381,7 @@ def build_scene(context, graph, params, progress=None):
         # forest/park interior fill (hash scatter, 1/90 m² forest, cap 3000)
         if params.get("do_vegetation", True):
             fills = vegetation.plan_area_trees(
-                graph["areas"], veg_ctx, conformed_z, roads=graph["roads"],
+                graph["areas"], veg_ctx, mesh_z, roads=graph["roads"],
                 blocked=paved_at)
             for f in fills:
                 lift = AREA_LIFT.get(f["area_kind"], AREA_LIFT_DEFAULT)
@@ -1031,7 +1416,10 @@ def build_scene(context, graph, params, progress=None):
     # per kind (26k tufts as 52k card quads, never 26k objects)
     tick(94, "vegetation")
     if params.get("do_vegetation", True):
-        veg_z = lambda x, y: conformed_z(x, y) + 0.04  # ride the lawn band top
+        # tufts are inset past the road's own frame (see verge_inset), so they
+        # stand on ground — 4 cm above the ground the camera sees, not 4 cm
+        # above an ideal field the visible grid may be decimetres away from
+        veg_z = lambda x, y: mesh_z(x, y) + 0.04   # noqa: E731
 
         def verge_inset(road):
             """Start the verge band where the road's own frame ends, so tufts

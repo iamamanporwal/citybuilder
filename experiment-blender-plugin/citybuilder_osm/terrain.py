@@ -141,6 +141,49 @@ def build_terrain(field, radius, corridors, quality, sink=0.0):
     return md
 
 
+def make_mesh_sampler(md, radius, quality):
+    """Return sample(x, y) -> z of the ground MESH `build_terrain` just built.
+
+    Everything else in the build drapes on the CONTINUOUS conformed field, but
+    what the camera sees is this grid's linear interpolation between samples of
+    it — and at low quality (10 m cells) beside a road corridor, whose conform
+    changes height sharply, the two part company by decimetres. A surface laid
+    on the field therefore hovers over the visible ground in one place and is
+    swallowed by it in the next. Draped surfaces ride THIS, so their clearance
+    is the clearance you actually see.
+
+    Exact, not bilinear: a renderer triangulates each quad (SW-SE-NE plus
+    SW-NE-NW), and on a cell whose corners twist — every cell along a road
+    conform's shoulder — the flat triangles sit decimetres away from the
+    bilinear surface. Interpolating the wrong one is enough for the terrain to
+    surface through paving that was laid a kerb height above it.
+    Sampling outside the grid clamps to its edge, like the field's own bake.
+    """
+    cell = _cell_for(quality)
+    n = max(1, int(math.ceil((2.0 * float(radius) * EXTENT_FACTOR) / cell)))
+    half = n * cell / 2.0
+    nv = n + 1
+    verts = md["verts"]
+    if len(verts) < nv * nv:      # not a grid from build_terrain — degenerate
+        return lambda x, y: 0.0
+
+    def sample(x, y):
+        fx = (min(max(float(x), -half), half) + half) / cell
+        fy = (min(max(float(y), -half), half) + half) / cell
+        i = min(int(fx), n - 1)
+        j = min(int(fy), n - 1)
+        tx, ty = fx - i, fy - j
+        z00 = verts[j * nv + i][2]          # SW
+        z10 = verts[j * nv + i + 1][2]      # SE
+        z01 = verts[(j + 1) * nv + i][2]    # NW
+        z11 = verts[(j + 1) * nv + i + 1][2]  # NE
+        if ty <= tx:                        # triangle SW-SE-NE
+            return z00 + tx * (z10 - z00) + ty * (z11 - z10)
+        return z00 + ty * (z01 - z00) + tx * (z11 - z01)   # triangle SW-NE-NW
+
+    return sample
+
+
 if __name__ == "__main__":
     # ---------------------------------------------------------------- fixtures
     class StubField:
@@ -294,6 +337,43 @@ if __name__ == "__main__":
     assert len(merged["faces"]) == len(md2["faces"]) + len(md3["faces"])
     assert len(merged["attrs"]["rock"]) == len(merged["faces"])
     assert len(merged["uvs"]) == len(merged["faces"])
+
+    # ------------------------------------------- mesh sampler == the built grid
+    ms = make_mesh_sampler(md, radius, "med")
+    for v in md["verts"]:                     # exact at every grid vertex
+        assert abs(ms(v[0], v[1]) - v[2]) < 1e-9, (v, ms(v[0], v[1]))
+    # ... and between them it interpolates the GRID, not the field: on the
+    # corridor's shoulder the two genuinely differ, which is the whole point
+    conf = make_conform_sampler(field, [corridor])
+    gap = max(abs(ms(x, 3.0) - conf(x, 3.0))
+              for x in [c * 0.5 for c in range(-60, 61)])
+    assert gap > 0.02, "grid and field agree everywhere — sampler is not reading the grid"
+    # the two triangles of a twisted cell, NOT their bilinear average: one
+    # raised corner, sampled either side of the SW-NE diagonal
+    cq, rq = 4.0, 20.0
+    nq = int(math.ceil(2 * rq * EXTENT_FACTOR / cq))
+    hq = nq * cq / 2.0
+    tw = geom.new_meshdata()
+    for jj in range(nq + 1):
+        for ii in range(nq + 1):
+            tw["verts"].append((-hq + ii * cq, -hq + jj * cq,
+                                1.0 if (ii, jj) == (3, 3) else 0.0))
+    ts = make_mesh_sampler(tw, rq, "high")
+    sw_x, sw_y = -hq + 3 * cq, -hq + 3 * cq
+    for tx, ty in ((0.75, 0.25), (0.25, 0.75)):
+        got = ts(sw_x + tx * cq, sw_y + ty * cq)
+        want = 1.0 - (tx if ty <= tx else ty)     # the flat triangle plane
+        assert abs(got - want) < 1e-9, (tx, ty, got, want)
+        assert abs(got - (1.0 - tx) * (1.0 - ty)) > 0.05, "sampler is bilinear"
+    assert abs(ts(sw_x + cq * 0.5, sw_y + cq * 0.5) - 0.5) < 1e-9  # on the diagonal
+
+    # clamped outside the grid, finite everywhere, no NaN
+    far = ms(10_000.0, -10_000.0)
+    assert far == ms(max(v[0] for v in md["verts"]),
+                     min(v[1] for v in md["verts"]))
+    assert make_mesh_sampler(geom.new_meshdata(), radius, "med")(1.0, 2.0) == 0.0
+    print(f"mesh sampler: exact on {len(md['verts'])} grid verts, "
+          f"max grid-vs-field gap {gap:.3f} m")
 
     print(f"terrain med grid: {len(md['verts'])} verts, {len(md['faces'])} quads "
           f"(on={checked_on}, mid={checked_mid}, far={checked_far}), "

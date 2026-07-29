@@ -53,6 +53,15 @@ BASE_WEIGHT = 0.25            # pull toward natural-terrain base height
 BRIDGE_LAYER_H = 6.5          # deck height per bridge layer (m)
 MAX_RAMP_GRADE = 0.06         # app tuning constant, ported for parity
                               # (§A3 ramp lengths use each edge's own cap)
+# A deck is only worth raising when the structure it belongs to is long enough
+# to climb up and come back down at a legal grade. OSM tags every little
+# crossing `bridge=yes` — a 12 m service way over an old-town passage, a slab
+# over a culvert, the ramp into a courtyard — and lifting those to layer x 6.5 m
+# hangs a short deck in the air with no ramp to reach it. Chains are measured
+# WHOLE (a real bridge is often mapped as several ways, each short on its own),
+# and a chain over water keeps its deck at any length: dropping it to grade
+# there would sink the carriageway into the river.
+MIN_LIFT_SPAN_M = 45.0
 
 # ---------------------------------------------------------------------------
 # §B constants — junction consolidation
@@ -522,13 +531,62 @@ def _dem_relief(center_lat, center_lon, extent_m):
 # §A — road graph build + node relaxation + edge grades
 # ---------------------------------------------------------------------------
 
-def _build_graph(roads, alias):
+def _liftable_bridges(roads, over_water=None):
+    """Road idxs whose `bridge=yes` deck earns its BRIDGE_LAYER_H lift.
+
+    Bridge ways are chained through shared (half-metre snapped) endpoints and
+    the chain is measured as a whole; a chain is liftable when it is at least
+    MIN_LIFT_SPAN_M long, or when any part of it stands over water. Everything
+    else keeps its deck on the ground it crosses — see MIN_LIFT_SPAN_M.
+    """
+    members = {}
+    ends = {}
+    for idx, r in enumerate(roads):
+        pts = r.get("pts") or []
+        if not r.get("bridge") or r.get("tunnel") or len(pts) < 2:
+            continue
+        members[idx] = pts
+        for key in (node_key(pts[0]), node_key(pts[-1])):
+            ends.setdefault(key, []).append(idx)
+    parent = {idx: idx for idx in members}
+
+    def find(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for idx_list in ends.values():                 # union everything that meets
+        for other in idx_list[1:]:
+            a, b = find(idx_list[0]), find(other)
+            if a != b:
+                parent[max(a, b)] = min(a, b)      # lower idx roots: deterministic
+    chain_len = {}
+    chain_wet = {}
+    for idx, pts in sorted(members.items()):
+        root = find(idx)
+        chain_len[root] = chain_len.get(root, 0.0) + geom.arc_lengths(pts)[-1]
+        if not chain_wet.get(root) and over_water is not None:
+            # densified so a long way over a narrow channel is not missed
+            dense, _ = geom.densify_polyline(pts, 8.0)
+            chain_wet[root] = any(over_water(p) for p in dense)
+    return {idx for idx in members
+            if chain_len[find(idx)] >= MIN_LIFT_SPAN_M or chain_wet.get(find(idx))}
+
+
+def _build_graph(roads, alias, grounded=(), liftable=None, over_water=None):
     """§A graph build. Returns (nodes, edges, internal_road_idxs).
 
     nodes[key] = {"p", "inc": [{"edge", "end", "far", "length"}],
-                  "has_surface", "b_elev", "pin"}
+                  "has_surface", "b_elev", "n_bridge", "pin"}
     edges[road_idx] = {"start", "end", "length", "max_grade", "bridge",
                        "b_elev", "width"}
+
+    `grounded` is the raw node keys where SOME at-grade way ends, whatever its
+    class — pedestrian ways never enter this graph (NON_DRIVABLE), yet a bridge
+    that lands on one is standing on real ground. `liftable` gates the deck
+    lift (see _liftable_bridges); `over_water(p)` decides whether a bridgehead
+    could be brought down to grade at all.
     """
     nodes = {}
     edges = {}
@@ -549,27 +607,44 @@ def _build_graph(roads, alias):
         length = geom.arc_lengths(pts)[-1]
         if length < 1e-3:
             continue
-        bridge = bool(r.get("bridge"))
+        bridge = bool(r.get("bridge")) and (liftable is None or idx in liftable)
         b_elev = max(r.get("layer") or 0, 1) * BRIDGE_LAYER_H if bridge else 0.0
         edges[idx] = {
             "start": ks, "end": ke, "length": length,
             "max_grade": _max_grade(cls), "bridge": bridge,
             "b_elev": b_elev, "width": float(r.get("width") or 0.0),
         }
-        for key, p, far, end in ((ks, pts[0], ke, 0), (ke, pts[-1], ks, 1)):
+        for key, raw, p, far, end in ((ks, raw_s, pts[0], ke, 0),
+                                      (ke, raw_e, pts[-1], ks, 1)):
             nd = nodes.get(key)
             if nd is None:
                 nd = nodes[key] = {"p": p, "inc": [], "has_surface": False,
-                                   "b_elev": 0.0}
+                                   "b_elev": 0.0, "n_bridge": 0}
             nd["inc"].append({"edge": idx, "end": end, "far": far,
                               "length": length})
-            nd["has_surface"] = nd["has_surface"] or not bridge
+            nd["has_surface"] = (nd["has_surface"] or not bridge
+                                 or raw in grounded)
+            nd["n_bridge"] += 1 if bridge else 0
             nd["b_elev"] = max(nd["b_elev"], b_elev)
     # Pin: a node touched only by bridge edges sits at deck height; any
     # at-grade edge frees it.
     for nd in nodes.values():
-        nd["pin"] = (nd["b_elev"]
-                     if nd["b_elev"] > 0 and not nd["has_surface"] else None)
+        pin = (nd["b_elev"]
+               if nd["b_elev"] > 0 and not nd["has_surface"] else None)
+        # ... but a DANGLING bridgehead — one bridge way arriving and nothing
+        # else — is almost never the real end of the structure: it is where the
+        # fetch bbox cut the road, or the approach embankment simply is not
+        # mapped. Pinning it left the deck stopping dead in mid-air (Mánesův
+        # most: 196 m of carriageway hanging 7.3 m over the bank, the single
+        # loudest "this is broken" object in the Prague build). Let it relax to
+        # the ground instead, so the span ramps down and lands. Only a
+        # bridgehead standing over water keeps the pin — there is nothing there
+        # to land on, and a deck dropped into the river is worse than a floating
+        # one. Mid-chain nodes (two bridge ways meeting) always keep it.
+        if (pin is not None and nd["n_bridge"] < 2
+                and not (over_water and over_water(nd["p"]))):
+            pin = None
+        nd["pin"] = pin
     return nodes, edges, internal
 
 
@@ -741,7 +816,7 @@ class Solve:
     """Result of the two-pass road elevation solve (SPEC.md contract)."""
 
     def __init__(self, roads, node_z, alias, clusters, internal, edges,
-                 grades, grounded, stats):
+                 grades, grounded, stats, liftable=None):
         self._roads = roads
         self.node_z = node_z       # {canonical_key: z}
         self.alias = alias         # {raw_key: canonical_key}
@@ -751,6 +826,7 @@ class Solve:
         self._edges = edges
         self._grades = grades
         self._grounded = grounded  # raw endpoint keys of at-grade ways
+        self._liftable = liftable  # road idxs whose deck earns its lift, or None
 
     def key_of(self, pt):
         k = node_key(pt)
@@ -770,7 +846,7 @@ class Solve:
             return [self.z_at(pts[0])] * n
         e = self._edges.get(road_idx)
         if e is None:
-            return self._legacy_profile(r, cum)          # §A6
+            return self._legacy_profile(r, cum, road_idx)   # §A6
         L = cum[-1]
         z0 = self.node_z[e["start"]]
         z1 = self.node_z[e["end"]]
@@ -815,15 +891,18 @@ class Solve:
             out.append(field.sample(x, y))
         return out
 
-    def _legacy_profile(self, r, cum):
+    def _legacy_profile(self, r, cum, road_idx=None):
         """§A6 legacy per-segment ramp fallback (paths/tunnels/degenerate),
         terrain-relative: at-grade paths follow the ground; path bridges ramp
-        from their grounded end heights up to base + deck."""
+        from their grounded end heights up to base + deck. A bridge whose chain
+        is too short to earn a deck (MIN_LIFT_SPAN_M) just follows the ground,
+        exactly as the corridor solve now treats one."""
         n = len(cum)
         L = cum[-1] if cum else 0.0
         pts = r.get("pts") or []
         base = self._base_along(pts, cum) if pts else [0.0] * n
-        if not r.get("bridge") or L <= 0 or len(pts) < 2:
+        lifted = self._liftable is None or road_idx in self._liftable
+        if not r.get("bridge") or not lifted or L <= 0 or len(pts) < 2:
             return base
         cap = _max_grade(r.get("class"))
         # short spans cannot reach full deck height at legal grade
@@ -841,36 +920,48 @@ class Solve:
         return out
 
 
-def solve(roads, field):
+def solve(roads, field, water_areas=()):
     """Two-pass road elevation solve (§A + §B) against the NATURAL field.
 
     Pass 1 solves on the raw graph, clustering then judges junction merges at
     solved heights (§B), and if any clusters formed the graph is rebuilt with
     the alias map and re-solved so each bridgehead sits at ONE height.
-    """
-    nodes1, edges1, internal1 = _build_graph(roads, {})
-    z1, it1, conv1 = _relax(nodes1, edges1, field)
-    alias, clusters = _cluster_junctions(nodes1, edges1, z1)
-    if alias:
-        nodes, edges, internal = _build_graph(roads, alias)
-        z, it, conv = _relax(nodes, edges, field)
-    else:
-        nodes, edges, internal = nodes1, edges1, internal1
-        z, it, conv = z1, it1, conv1
-    grades = _edge_grades(nodes, edges, z)
 
+    `water_areas` (the same rendered-water rings the field was built from) is
+    what tells a bridge deck whether there is anything under it to land on.
+    """
     # Grounded raw keys — endpoints of any at-grade (non-bridge, non-tunnel)
-    # way; used by the legacy ramp fallback (§A6).
+    # way, whatever its class. Used by the legacy ramp fallback (§A6) and by
+    # the bridgehead pin (a bridge landing on a footway IS on the ground).
     grounded = set()
     for r in roads:
         pts = r.get("pts") or []
         if len(pts) >= 2 and not r.get("bridge") and not r.get("tunnel"):
             grounded.add(node_key(pts[0]))
             grounded.add(node_key(pts[-1]))
+    waters, _grid, _pad = _prep_waters(water_areas)
+    over_water = ((lambda p: any(_inside_water(p, w) for w in waters))
+                  if waters else None)
+    liftable = _liftable_bridges(roads, over_water)
+
+    def build(alias):
+        return _build_graph(roads, alias, grounded=grounded, liftable=liftable,
+                            over_water=over_water)
+
+    nodes1, edges1, internal1 = build({})
+    z1, it1, conv1 = _relax(nodes1, edges1, field)
+    alias, clusters = _cluster_junctions(nodes1, edges1, z1)
+    if alias:
+        nodes, edges, internal = build(alias)
+        z, it, conv = _relax(nodes, edges, field)
+    else:
+        nodes, edges, internal = nodes1, edges1, internal1
+        z, it, conv = z1, it1, conv1
+    grades = _edge_grades(nodes, edges, z)
 
     stats = {"iterations": it, "converged": conv, "clusters": len(clusters)}
     out = Solve(roads, z, alias, clusters, internal, edges, grades,
-                grounded, stats)
+                grounded, stats, liftable=liftable)
     out._field = field  # legacy path profiles ride the terrain field
     return out
 
@@ -980,10 +1071,59 @@ if __name__ == "__main__":
         assert abs(prof[i] - prof[npf - 1 - i]) < 1e-9, "asymmetric hump"
     assert abs(prof[0]) < 1e-9 and abs(prof[-1]) < 1e-9
     assert prof[1] > prof[0], "ramp should rise off the abutment"
-    # lone bridge (no at-grade touch): ends pinned to deck height, flat 6.5
+    # Lone bridge, nothing at either end. A dangling bridgehead is where the
+    # fetch cut the road, not the end of the structure: the deck must ramp DOWN
+    # and land, not hang. (This assertion used to demand the opposite — a flat
+    # deck 6.5 m up ending in mid-air, which is the artifact the pin rule now
+    # avoids. See _build_graph.)
     sv_lone = solve([br_roads[0]], flatf)
     prof_lone = sv_lone.profile(0, cum)
-    assert max(prof_lone) == min(prof_lone) == BRIDGE_LAYER_H
+    assert abs(max(prof_lone) - BRIDGE_LAYER_H) < 1e-9, max(prof_lone)
+    assert abs(prof_lone[0]) < 1e-9 and abs(prof_lone[-1]) < 1e-9, \
+        "a dangling bridgehead must come down to the ground"
+    # ... unless it dangles over water, where there is nothing to land on
+    river = [{"ring": [(-400, -200), (400, -200), (400, 200), (-400, 200)],
+              "holes": []}]
+    wetf = build_field("flat", 400, river)
+    sv_wet = solve([br_roads[0]], wetf, water_areas=river)
+    prof_wet = sv_wet.profile(0, cum)
+    assert max(prof_wet) == min(prof_wet) == BRIDGE_LAYER_H, \
+        "a bridgehead over water keeps its deck up"
+    # Short spans stay at grade: OSM tags every culvert slab `bridge=yes`, and
+    # a 12 m deck lifted 6.5 m is the floating-black-strip artifact.
+    short = [{"class": "service", "width": 5, "pts": [(0, 0), (12, 0)],
+              "bridge": True, "layer": 1},
+             {"class": "service", "width": 5, "pts": [(-40, 0), (0, 0)]},
+             {"class": "service", "width": 5, "pts": [(12, 0), (52, 0)]}]
+    sv_short = solve(short, flatf)
+    scum = geom.arc_lengths(short[0]["pts"])
+    assert max(sv_short.profile(0, scum)) < 0.05, "12 m culvert must stay at grade"
+    assert sv_short._edges[0]["bridge"] is False
+    # ... but the same 12 m way over water still gets its deck
+    sv_shortw = solve(short, wetf, water_areas=river)
+    assert sv_shortw._edges[0]["bridge"] is True
+    wprof = sv_shortw.profile(0, geom.arc_lengths(
+        geom.densify_polyline(short[0]["pts"], 2.0)[0]))
+    assert max(wprof) - min(wprof) > 1.5, "deck must climb clear of the water"
+    # ... and short ways that CHAIN into a real bridge are lifted together:
+    # 3 x 20 m = 60 m >= MIN_LIFT_SPAN_M, measured whole
+    chain3 = [{"class": "residential", "width": 7, "bridge": True, "layer": 1,
+               "pts": [(x, 0), (x + 20, 0)]} for x in (0, 20, 40)]
+    sv_chain = solve(chain3 + [{"class": "residential", "width": 7,
+                                "pts": [(-60, 0), (0, 0)]}], flatf)
+    assert all(sv_chain._edges[i]["bridge"] is True for i in range(3)), \
+        "a chain of short ways is one bridge"
+    assert max(sv_chain.profile(1, geom.arc_lengths(chain3[1]["pts"]))) > 1.0
+    # A bridge landing on a PEDESTRIAN way is on the ground — footways never
+    # enter the corridor graph, so the pin used to hang the deck off them.
+    ped = [{"class": "residential", "width": 7, "bridge": True, "layer": 1,
+            "pts": [(0, 0), (0, 120)]},
+           {"class": "footway", "width": 2, "pts": [(0, 0), (60, 0)]},
+           {"class": "footway", "width": 2, "pts": [(0, 120), (60, 120)]}]
+    sv_ped = solve(ped, flatf)
+    pprof = sv_ped.profile(0, geom.arc_lengths(ped[0]["pts"]))
+    assert abs(pprof[0]) < 1e-9 and abs(pprof[-1]) < 1e-9, \
+        "bridgeheads on footways must sit on the ground"
     # legacy fallback: a footway bridge is not a corridor edge, grounded ends
     leg = [{"class": "footway", "width": 2,
             "pts": [(0, 0), (60, 0)], "bridge": True, "layer": 1},

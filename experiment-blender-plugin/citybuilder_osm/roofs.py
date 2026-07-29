@@ -545,12 +545,15 @@ def _balconies(md, ring, base_z, h, bid):
 # public API
 # =============================================================================
 
-def build_building(b, base_z):
+def build_building(b, base_z, sink=BASE_SINK):
     """graph["buildings"] dict + seat elevation → MeshData (SPEC.md roofs.py).
 
-    Walls run base_z − BASE_SINK → base_z + height (or from base_z +
+    Walls run base_z − `sink` → base_z + height (or from base_z +
     min_height for floating parts like building:part decks); courtyard holes
-    honoured. Roof per _pick_shape (+ bpypolyskel skeleton path in Blender).
+    honoured. `sink` defaults to BASE_SINK; the caller deepens it for a
+    footprint sitting across falling ground, so the downhill wall still reaches
+    below grade instead of hanging over a gap. Roof per _pick_shape (+
+    bpypolyskel skeleton path in Blender).
     b["look"] (recognizer) drives wall/roof materials, tint, storefront band
     and balconies; absent look = exact v0.5 behaviour.
     """
@@ -568,7 +571,7 @@ def build_building(b, base_z):
 
     h = max(1.0, float(b.get("height") or 8.0))
     minh = max(0.0, min(float(b.get("min_height") or 0.0), h - 0.5))
-    z0 = (base_z + minh) if minh > 0 else (base_z - BASE_SINK)
+    z0 = (base_z + minh) if minh > 0 else (base_z - max(sink, 0.0))
     top = base_z + h
     shape, skeleton_wanted = _pick_shape(b, ring, holes, h)
 

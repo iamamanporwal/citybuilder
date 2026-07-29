@@ -513,22 +513,34 @@ def build_arch(centerline, elevs, width, color, water_y=-1.2, towers=False,
     parapet_h = 1.05
     deck_thk = 0.7
     n_spans, pitch, pier_half, open_half = _arch_params(length)
-    crown = min(path.elevs) - deck_thk  # arch crown = lowest deck − deck thickness
-    rise = _clamp(open_half * 0.72, 1.5, max(1.5, crown - water_y - 1.6))
-    spring_z = crown - rise
-    arch_rad = (open_half * open_half + rise * rise) / (2.0 * rise)
-    circle_cz = crown - arch_rad
     node_s = [k * pitch for k in range(n_spans + 1)]     # piers + both abutments
     mid_s = [(k + 0.5) * pitch for k in range(n_spans)]  # opening centres
+    # Every opening is struck from the deck DIRECTLY ABOVE IT, not from one
+    # crown for the whole bridge. A river span that ramps down to its
+    # embankments falls several metres along its length, and a single crown at
+    # the lowest deck point (`min(path.elevs)`) left the arches down at water
+    # level while the spandrel above the high end grew into a blank wall ten
+    # metres tall — 196 m of featureless masonry across the scene, which is
+    # what a raised deck actually looked like. Per-span crowns keep each
+    # opening the same shape relative to its own piece of deck, which is also
+    # how a real multi-span arch bridge is built.
+    spans = []
+    for ms in mid_s:
+        crown = path.at(ms)[2] - deck_thk
+        rise = _clamp(open_half * 0.72, 1.5, max(1.5, crown - water_y - 1.6))
+        rad = (open_half * open_half + rise * rise) / (2.0 * rise)
+        spans.append({"mid": ms, "crown": crown, "rise": rise, "rad": rad,
+                      "cz": crown - rad, "spring": crown - rise})
 
     def under_z(s):
         d = min(abs(s - ps) for ps in node_s)
         if d <= pier_half:            # over a pier/abutment: drop to water
             return water_y
-        m = min(abs(s - ms) for ms in mid_s)
-        if m <= open_half:            # circular soffit
-            return circle_cz + math.sqrt(max(0.0, arch_rad * arch_rad - m * m))
-        return spring_z               # haunch shelf (only when openHalf clamped)
+        sp = min(spans, key=lambda q: abs(s - q["mid"]))
+        m = abs(s - sp["mid"])
+        if m <= open_half:            # circular soffit of THIS opening
+            return sp["cz"] + math.sqrt(max(0.0, sp["rad"] ** 2 - m * m))
+        return sp["spring"]           # haunch shelf (only when openHalf clamped)
 
     # stations: 1.5 m grid + pier-edge pairs so pier faces are crisp verticals
     st = set()
@@ -610,8 +622,11 @@ def build_arch(centerline, elevs, width, color, water_y=-1.2, towers=False,
         _wing_walls(md, plan, half, top_z, uz, ground, len(stations))
 
     # -- piers (box, slightly wider than deck) + triangular cutwaters --
-    pier_top = max(spring_z, water_y + 0.5)
     for kk in range(1, n_spans):
+        # cap under the LOWER of the two openings it carries, so a pier on the
+        # ramp is not stretched up to the height of the midspan arches
+        pier_top = max(min(spans[kk - 1]["spring"], spans[kk]["spring"]),
+                       water_y + 0.5)
         s = node_s[kk]
         pos, t, _z = path.at(s)
         n = (-t[1], t[0])
@@ -895,6 +910,55 @@ if __name__ == "__main__":
     assert min(spans) > 0.05, f"degenerate stone UV span {min(spans)}"
     print(f"stone UVs ok: {len(stone_uv)} faces, "
           f"span {min(spans):.2f}..{max(spans):.2f} m")
+
+    # --- sloping deck: the masonry must FOLLOW the deck ---
+    # A real river span ramps down to its embankments (elevation.py now lands
+    # every dangling bridgehead), so the deck falls ~7 m along its length. With
+    # one global crown the arches stayed at water level and the spandrel over
+    # the high end became a blank wall; each opening must be struck from the
+    # deck above it instead.
+    RAMP_PTS = [(0.0, 0.0), (60.0, 0.0), (140.0, 0.0), (200.0, 0.0)]
+    RAMP_Z = [0.0, 6.5, 6.5, 0.0]
+
+    def ramp_deck_at(x):
+        for i in range(len(RAMP_PTS) - 1):
+            x0, x1 = RAMP_PTS[i][0], RAMP_PTS[i + 1][0]
+            if x0 - 1e-9 <= x <= x1 + 1e-9:
+                t = 0.0 if x1 == x0 else (x - x0) / (x1 - x0)
+                return geom.lerp(RAMP_Z[i], RAMP_Z[i + 1], t)
+        return RAMP_Z[-1]
+
+    slope = build_arch(RAMP_PTS, RAMP_Z, 10.0, "#b8a883", water_y=-1.2)
+    check_mesh(slope, "arch sloping")
+    # still drivable off both ends — same rule as check_exitable, but measured
+    # against the LOCAL deck height (a ramped carriageway climbs off z=0, so a
+    # single deck_z would flag the road surface itself)
+    for fi, (f, mat) in enumerate(zip(slope["faces"], slope["mats"])):
+        if mat == MAT_DECK:
+            continue                      # the carriageway is not an obstacle
+        fv = [slope["verts"][i] for i in f]
+        xs, ys, zs = ([v[k] for v in fv] for k in (0, 1, 2))
+        if not (max(xs) <= 3.0 or min(xs) >= 197.0):
+            continue
+        deck = ramp_deck_at(sum(xs) / len(xs))
+        if max(zs) <= deck + 0.05 or min(zs) >= deck + 2.2:
+            continue
+        assert max(ys) <= -(5.0 - 0.45) or min(ys) >= 5.0 - 0.45, (
+            f"arch sloping: face {fi} ({mat}) blocks the deck corridor at an "
+            f"abutment: y[{min(ys):.2f},{max(ys):.2f}]")
+    s_ns, s_pitch, _s_ph, _s_oh = _arch_params(200.0)
+    # the soffit crown of every opening sits one deck thickness under ITS deck
+    for kk in range(s_ns):
+        mid_x = (kk + 0.5) * s_pitch
+        col = [v[2] for v in slope["verts"]      # 0.8 = half the 1.5 m station grid
+               if abs(v[0] - mid_x) < 0.8 and abs(abs(v[1]) - 5.0) < 1e-6]
+        assert col, f"no edge vertices at opening {kk} (x={mid_x:.1f})"
+        want = ramp_deck_at(mid_x) - 0.7
+        assert abs(min(col) - want) < 0.3, (
+            f"opening {kk} at x={mid_x:.0f}: soffit {min(col):.2f} but the deck "
+            f"above it is at {ramp_deck_at(mid_x):.2f} (want {want:.2f}) — the "
+            f"masonry is not following the deck")
+    print(f"sloping deck OK: {s_ns} openings, each struck from its own deck")
 
     # --- wing walls: the span must land on the bank, not stop in mid-air ---
     GZ = 4.0                                   # flat bank 4 m above datum
