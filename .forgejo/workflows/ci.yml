@@ -26,5 +26,26 @@ jobs:
         run: npm ci
       - name: Test
         run: npm run test
+      # The Blender add-on's pure modules self-test outside Blender. They were
+      # individual `python3 <module>.py` entry points that nothing ran
+      # collectively, so a break was found by whoever happened to run that module.
+      - name: Add-on self-tests
+        run: |
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends python3
+          npm run test:selftests
+      # Export budget gate — docs/dart-racer-optimization-plan.md §2/§W9. A bundle
+      # that misses the draw-call, material or texture-VRAM budget fails the PR
+      # instead of being discovered in-engine as "20 FPS for no visible reason".
+      #
+      # Gated on a FRESHLY GENERATED bundle, not on the committed export/ samples:
+      # those are stale artifacts (export/unity-prague-sample/ predates the
+      # optimizer work and still trips B1/B2), and a gate that fails on checked-in
+      # binaries tests history rather than the code in the PR. The bundled Prague
+      # sample builds fully offline, so this needs no network.
+      - name: Export budget gate
+        run: |
+          npm run generate -- --sample prague --out /tmp/ci-bundle
+          python3 experiment-blender-plugin/citybuilder_osm/glbaudit.py /tmp/ci-bundle/city_scene.glb --strict
+          python3 experiment-blender-plugin/citybuilder_osm/glbaudit.py /tmp/ci-bundle/city_collision.glb --strict
       - name: Build
         run: npm run build

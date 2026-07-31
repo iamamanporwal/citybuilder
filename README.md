@@ -17,7 +17,7 @@ The browser editor needs **no backend, no API keys, no configuration** — clone
 |---|---|---|
 | **Browser editor** | The full SPA: pick an area, build, inspect, edit, replace, drive, export. No keys required. | `npm run dev` → [http://localhost:5173](http://localhost:5173) |
 | **World API** | `POST` a bbox, get back a CDN-hosted, Draco-compressed map bundle a game downloads at runtime. Deterministic cache: same bbox+options → same id, generated once. | [docs/world-api.md](docs/world-api.md) · [api/v1/maps/](api/v1/maps/) |
-| **Blender add-on** | A standalone Blender 4.2+ extension (v0.9.0) that builds the same kind of city natively in Blender, for Cycles renders and DCC work. | [experiment-blender-plugin/](experiment-blender-plugin/) |
+| **Blender add-on** | A standalone Blender 4.2+ extension (v0.9.8) that builds the same kind of city natively in Blender, for Cycles renders and DCC work, and exports a baked, budget-audited game bundle. | [experiment-blender-plugin/](experiment-blender-plugin/) |
 
 All three share the same design rules — deterministic geometry, locked roads, ODbL attribution stamped into every export — and the API and CLI share the *actual* pipeline code with the browser app ([src/headless/generate.ts](src/headless/generate.ts) mirrors [src/app/buildCity.ts](src/app/buildCity.ts), and both export through [src/export/bundle.ts](src/export/bundle.ts), so artifacts are byte-compatible).
 
@@ -133,14 +133,19 @@ Sample outputs live in [export/](export/).
 
 ## Blender add-on
 
-[experiment-blender-plugin/](experiment-blender-plugin/) is a self-contained Blender extension (**v0.9.0**, Blender 4.2+, tested on 5.x) that builds a game-ready city natively in Blender from OSM: framed roads (curbs, sidewalks, verges, markings, crosswalks, junction pads), elevation (corridor solve + flat/hills/real DEM terrain), buildings with courtyard holes and gabled/hipped/pyramidal/dome roofs, procedural facade shaders with lit windows, **shopfronts** (glazed cavities with lit interiors, shelves, mullions, awning-fabric and poster libraries, neon tubes, and real OSM shop names as 3D lettering), landmark bridges, street props, vegetation, and one-click game export matching the app's bundle contract.
+[experiment-blender-plugin/](experiment-blender-plugin/) is a self-contained Blender extension (**v0.9.8**, Blender 4.2+, tested on 5.x) that builds a game-ready city natively in Blender from OSM: framed roads (curbs, sidewalks, verges, markings, crosswalks, junction pads), elevation (corridor solve + flat/hills/real DEM terrain), buildings with courtyard holes and gabled/hipped/pyramidal/dome roofs, procedural facade shaders with lit windows, **shopfronts** (glazed cavities with lit interiors, shelves, mullions, awning-fabric and poster libraries, neon tubes, and real OSM shop names as 3D lettering), landmark bridges, street props, vegetation, and one-click game export matching the app's bundle contract.
 
-Its architecture rule keeps it testable: **only `build.py`, `matlib.py`, `export_game.py`, `__init__.py` may import `bpy`** — every other module is pure stdlib Python emitting a `MeshData` dict, so each self-tests with plain `python3`:
+**The export bakes.** Blender's glTF writer can only translate an image or a constant on a Principled socket, so it silently dropped every procedural graph and wrote the socket default — a v0.9.4 export loaded in-engine as an entirely white city (measured: 37 of 67 materials). Since v0.9.5 the export bakes each material to metre-true tiles (`bakelib`), carries per-face variation as `COLOR_0` (`vertexcolor`), and gates itself on a GLB audit (`glbaudit`) that now also enforces the draw-call / material / texture-VRAM budget from [docs/dart-racer-optimization-plan.md](docs/dart-racer-optimization-plan.md). Resident VRAM is the number that matters and the file size hides it, since PNG/JPEG decompress to full RGBA on the GPU — so **export at Low for browser targets** until `toktx` is in the toolchain.
+
+Its architecture rule keeps it testable: **only `build.py`, `matlib.py`, `export_game.py`, `bakelib.py`, `vertexcolor.py`, `__init__.py` may import `bpy`** — every other module is pure stdlib Python emitting a `MeshData` dict, so each self-tests with plain `python3`:
 
 ```bash
 cd experiment-blender-plugin/citybuilder_osm && python3 shopfronts.py   # any pure module
+npm run test:selftests                    # every pure module's self-test at once
+npm run audit:glb -- path/to/city_scene.glb --strict
 blender --background --factory-startup --python citybuilder_osm/matlib.py
 blender --background --factory-startup --online-mode --python test_headless.py -- prague outdir
+blender --background --factory-startup --online-mode --python test_bake.py -- outdir
 ```
 
 See [experiment-blender-plugin/README.md](experiment-blender-plugin/README.md) for install/upgrade steps, [SPEC.md](experiment-blender-plugin/SPEC.md) for module contracts, and [PLAN.md](experiment-blender-plugin/PLAN.md) for the roadmap.
@@ -357,7 +362,7 @@ citybuilder/
 │   ├── __tests__/             # 27 suites (see Tests)
 │   └── types.ts               # City Graph schema
 ├── tools/                     # CLIs: generate-city, bake, unity-export, asset curation, concept
-├── experiment-blender-plugin/ # Blender extension (v0.9.0) + headless test matrix
+├── experiment-blender-plugin/ # Blender extension (v0.9.8) + headless test matrix
 ├── citybuilder-prd.md         # full product spec
 └── package.json
 ```
@@ -400,7 +405,7 @@ Deployment-only (set on the Vercel project, not needed locally):
 2. **Run `npm test`** before and after your change — especially if you touch ingest, procgen, physics, or depth configuration; the suites encode hard-won invariants (see [docs/water-and-flicker-rca.md](docs/water-and-flicker-rca.md) for why).
 3. **Type-check** with `npm run build`.
 4. **Preserve determinism** — procedural choices must be seeded by feature id, never by wall-clock time or unseeded randomness. The World API's cache correctness depends on this.
-5. **Blender add-on:** keep `bpy` imports confined to `build.py` / `matlib.py` / `export_game.py` / `__init__.py`, run the changed module's `python3 <module>.py` self-test, and rebuild the zip (its version must match `blender_manifest.toml`).
+5. **Blender add-on:** keep `bpy` imports confined to `build.py` / `matlib.py` / `export_game.py` / `bakelib.py` / `vertexcolor.py` / `__init__.py`, run `npm run test:selftests` (every pure module at once), and rebuild the zip (its version must match `blender_manifest.toml`, and the README's install/build commands must name that zip).
 6. **Respect licensing** — map data is © OpenStreetMap contributors (ODbL 1.0); attribution is shown in-app and stamped into exports. Only CC0/CC-BY/CC-BY-SA assets may be bundled. Keep it that way.
 
 ---
