@@ -7,6 +7,38 @@ living streets (verge grass/shrubs, forest fill, 3 tree species), buildings v3
 balconies, domes, building:part), church spires + water towers + chimneys,
 elevation solve + terrain (flat/hills/real DEM), landmark bridges, street
 props, game export (unity_city.json + GLB).
+v0.9.8: night windows survive the bake. Two bugs cancelled each other out and
+hid both: the emissive bake read Emission COLOUR only and discarded the
+node-driven STRENGTH that masks the lit cells, so every texel of a facade
+emitted (whole buildings glowing as one slab); and the lit-cell gate itself was
+a white-noise hash thresholded at 0.82, which cannot survive being baked to a
+2-column x 2-floor tile — the exported city only ever samples FOUR hash values
+and none of them clears the threshold, so once the mask was carried correctly
+the result was ZERO lit windows citywide. Fixed both: bakelib bakes normalised
+RADIANCE (colour x strength, peak handed to KHR_materials_emissive_strength via
+emissive_plan), and matlib._lit_cell lights one deterministic cell per 2x2
+block (25%) on the same period the baked base colour already repeats on. Grass
+and leaf cards are painted at 256 px (was 128). test_bake.py asserts every
+emitting material has an emissiveTexture and that the map is a MASK rather than
+a lit rectangle.
+v0.9.7: performance budgets enforced at export. Bake resolution is now capped
+per ROLE as well as by density (bakelib.ROLE_CEILINGS), because a texels-per-
+metre target alone sent the 5.2x6.4 m facade tile to 2048 px and PNG/JPEG
+decompress to full RGBA on the GPU — ~70 materials x ~3 maps resided as
+~1.1 GB of texture VRAM while the FILE was only ~60 MB, which is a 20 FPS
+scene in a browser for no visible reason. Resident VRAM is now reported in
+textures_manifest.json and in the export operator, and glbaudit gained the
+budget rules (draw calls / materials / VRAM, measured against what a camera can
+actually see) plus fidelity rules for one-sided alpha-tested foliage, texture
+slots that disagree on KHR_texture_transform, and textured primitives with no
+UVs. See docs/dart-racer-optimization-plan.md.
+v0.9.6: bake resolution derived from a texels-per-metre target, so grass and
+terrain are as sharp as props (v0.9.5 fixed 512 px made sharpness depend on
+tile size).
+v0.9.5: BAKED game export — every procedural material is baked to glTF-safe
+image textures (bakelib) with per-face variation carried as COLOR_0
+(vertexcolor) and an automatic GLB audit (glbaudit), because Blender's glTF
+writer cannot translate a shader graph and silently exports it as white.
 """
 import time
 import traceback
@@ -226,6 +258,8 @@ class CITYBUILDER_PT_panel(bpy.types.Panel):
         layout.operator("citybuilder.clear", icon="TRASH")
         layout.separator()
         layout.operator("citybuilder.export_game", icon="EXPORT")
+        layout.label(text="Export bakes textures (needed for engines)",
+                     icon="TEXTURE")
         layout.label(text="Fetch + build takes 10-60 s", icon="INFO")
         layout.label(text="Data © OSM · Textures: ambientCG (CC0)")
 

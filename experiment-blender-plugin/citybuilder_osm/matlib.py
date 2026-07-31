@@ -576,7 +576,50 @@ _GLOW_HEX = "#ffd9a0"
 # (frac(v/3.2) in 0.31..0.69); columns every 2.6 m, band frac(u/2.6) 0.27..0.73.
 _FLOOR_H, _WIN_V0, _WIN_V1 = 3.2, 0.31, 0.69
 _COL_W, _WIN_U0, _WIN_U1 = 2.6, 0.27, 0.73
-_LIT_THRESHOLD = 0.82   # white-noise gate → ~18% of window cells glow
+
+# Which window cells are lit at night: ONE per 2 x 2 block, i.e. 25%.
+#
+# This used to be a white-noise hash per cell thresholded at 0.82 ("~18% lit"),
+# which is the right idea for a Cycles render and impossible for the game
+# export. bakelib bakes this material to a tile of 2 columns x 2 floors
+# (bakelib._FACADE_TILE), so the exported city only ever sees FOUR hash samples
+# — WN(0,0), WN(1,0), WN(0,1), WN(1,1) — and they are the same four constants
+# for every facade material in every city. Measured after the emissive bake was
+# fixed to carry the mask: none of the four clears 0.82, so the whole city
+# exported with ZERO lit windows. (The bug that hid this was the bake reading
+# Emission COLOR only and throwing the mask away, which lit every texel — the
+# whole-building night glow.)
+#
+# A fixed cell per block is deterministic, cannot roll snake-eyes, and repeats
+# on exactly the period the baked base colour already repeats on, so the lit
+# windows are no more regular than the window grid they sit in. Cycles renders
+# lose the hash scatter; that is the price of one tile per material.
+_LIT_CELL_U, _LIT_CELL_V = 1, 0    # lit column/floor parity within each block
+
+
+def _lit_cell(nt, col_index, floor_index, loc=(0, 0)):
+    """1.0 on the lit window cell of each 2 x 2 block, else 0.0.
+
+    Parity via FRACT(i/2) rather than MODULO: FRACT is a - floor(a), so it
+    stays in [0,1) for negative indices too, and a wall whose UV origin sits
+    below grade must not emit a negative strength.
+    """
+    x, y = loc
+    outs = []
+    for i, (index, want) in enumerate(((col_index, _LIT_CELL_U),
+                                       (floor_index, _LIT_CELL_V))):
+        half = _math(nt, "MULTIPLY", index, 0.5, (x, y - i * 140))
+        par = _math(nt, "FRACT", half.outputs[0], None, (x + 180, y - i * 140))
+        odd = _math(nt, "MULTIPLY", par.outputs[0], 2.0, (x + 360, y - i * 140))
+        odd.label = "odd cell" if want else "even cell"
+        if want:
+            outs.append(odd.outputs[0])
+        else:
+            inv = _math(nt, "SUBTRACT", 1.0, odd.outputs[0], (x + 540, y - i * 140))
+            outs.append(inv.outputs[0])
+    lit = _math(nt, "MULTIPLY", outs[0], outs[1], (x + 720, y - 70))
+    lit.label = "25% of cells lit"
+    return lit
 
 
 def _build_wall(mat, photo=None, base="plaster"):
@@ -702,19 +745,12 @@ def _build_wall(mat, photo=None, base="plaster"):
     _in(rmix, "B_Float").default_value = 0.15   # glass
     ln(_outp(rmix, "Result_Float"), bsdf.inputs["Roughness"])
 
-    # -- lit windows: white noise per window cell ---------------------------------
+    # -- lit windows: one cell per 2 x 2 block ------------------------------------
     flu = _math(nt, "FLOOR", du.outputs[0], None, (-1380, -640))
+    flu.label = "column index"
     flv = _math(nt, "FLOOR", dv.outputs[0], None, (-1380, -800))
-    comb = nt.nodes.new("ShaderNodeCombineXYZ")
-    comb.location = (-1200, -700)
-    ln(flu.outputs[0], comb.inputs["X"])
-    ln(flv.outputs[0], comb.inputs["Y"])
-    wn = nt.nodes.new("ShaderNodeTexWhiteNoise")
-    wn.noise_dimensions = "3D"
-    wn.location = (-1020, -700)
-    ln(comb.outputs["Vector"], wn.inputs["Vector"])
-    lit = _math(nt, "GREATER_THAN", wn.outputs["Value"], _LIT_THRESHOLD, (-840, -700))
-    lit.label = "~18% cells lit"
+    flv.label = "floor index"
+    lit = _lit_cell(nt, flu.outputs[0], flv.outputs[0], (-1200, -700))
     # variety: dimmer for high-tint buildings — (1 − tint·0.5)
     th = _math(nt, "MULTIPLY", at.outputs["Fac"], 0.5, (-840, -880))
     variety = _math(nt, "SUBTRACT", 1.0, None, (-660, -880))
@@ -725,8 +761,8 @@ def _build_wall(mat, photo=None, base="plaster"):
     strength.label = "emission strength"
     _set(bsdf, ("Emission Color", "Emission"), _hex_rgba(_GLOW_HEX))
     ln(strength.outputs[0], bsdf.inputs["Emission Strength"])
-    _frame(nt, "Lit windows (white noise per cell)",
-           flu, flv, comb, wn, lit, th, variety, gate, gate2, strength)
+    _frame(nt, "Lit windows (one cell per 2x2 block)",
+           flu, flv, th, variety, gate, gate2, strength)
 
 
 def _build_terrain(mat, photo=None):
@@ -1061,27 +1097,20 @@ def _build_curtain(mat):
     _in(mmix, "B_Float").default_value = 0.8
     ln(_outp(mmix, "Result_Float"), bsdf.inputs["Metallic"])
 
-    # lit cells (cooler office glow), suppressed on mullions
+    # lit cells (cooler office glow), suppressed on mullions. One cell per 2 x 2
+    # block for the same reason the facade uses it — a white-noise gate does not
+    # survive being baked to a 2-column x 2-floor tile (see _lit_cell).
     flu = _math(nt, "FLOOR", du.outputs[0], None, (-1380, -640))
     flv = _math(nt, "FLOOR", dv.outputs[0], None, (-1380, -800))
-    comb = nt.nodes.new("ShaderNodeCombineXYZ")
-    comb.location = (-1200, -700)
-    ln(flu.outputs[0], comb.inputs["X"])
-    ln(flv.outputs[0], comb.inputs["Y"])
-    wn = nt.nodes.new("ShaderNodeTexWhiteNoise")
-    wn.noise_dimensions = "3D"
-    wn.location = (-1020, -700)
-    ln(comb.outputs["Vector"], wn.inputs["Vector"])
-    lit = _math(nt, "GREATER_THAN", wn.outputs["Value"], 0.86, (-840, -700))
-    lit.label = "~14% cells lit"
+    lit = _lit_cell(nt, flu.outputs[0], flv.outputs[0], (-1200, -700))
     inv = _math(nt, "SUBTRACT", 1.0, None, (-840, -560))
     ln(mull.outputs[0], inv.inputs[1])
-    gate = _math(nt, "MULTIPLY", lit.outputs[0], inv.outputs[0], (-660, -700))
-    strength = _math(nt, "MULTIPLY", gate.outputs[0], 1.4, (-480, -700))
+    gate = _math(nt, "MULTIPLY", lit.outputs[0], inv.outputs[0], (-400, -700))
+    strength = _math(nt, "MULTIPLY", gate.outputs[0], 1.4, (-220, -700))
     strength.label = "emission strength"
     _set(bsdf, ("Emission Color", "Emission"), _hex_rgba("#dce8ff"))
     ln(strength.outputs[0], bsdf.inputs["Emission Strength"])
-    _frame(nt, "Lit cells", flu, flv, comb, wn, lit, inv, gate, strength)
+    _frame(nt, "Lit cells", flu, flv, inv, gate, strength)
 
 
 def _build_storefront(mat):
@@ -1118,7 +1147,7 @@ def _build_storefront(mat):
 _GRASS_CARD_IMG = "CB grass_card"
 
 
-def _grass_card_image(size=128):
+def _grass_card_image(size=256):
     img = bpy.data.images.get(_GRASS_CARD_IMG)
     if img is not None and img.size[0] == size:
         return img
@@ -1171,7 +1200,7 @@ def _grass_card_image(size=128):
 _LEAF_CARD_IMG = "CB leaf_card"
 
 
-def _leaf_card_image(size=128):
+def _leaf_card_image(size=256):
     """Alpha texture of a leaf CLUSTER — the canopy equivalent of the grass card.
 
     Tree crowns and verge shrubs were smooth ellipsoids of flat green, which is
@@ -1633,7 +1662,7 @@ if __name__ == "__main__":
     assert gcb.inputs["Alpha"].is_linked, "grass card alpha clip missing"
     tex_nodes = [n for n in gc.node_tree.nodes if n.type == "TEX_IMAGE"]
     assert tex_nodes and tex_nodes[0].image.name == "CB grass_card"
-    assert tex_nodes[0].image.size[0] == 128
+    assert tex_nodes[0].image.size[0] == 256
     gc_attrs = {n.attribute_name for n in gc.node_tree.nodes if n.type == "ATTRIBUTE"}
     assert gc_attrs == {"tint", "dry"}, gc_attrs
     # image really carries painted blades: some pixels opaque, some transparent
@@ -1648,7 +1677,7 @@ if __name__ == "__main__":
     assert lcb.inputs["Alpha"].is_linked, "leaf card alpha clip missing"
     lt = [n for n in lc.node_tree.nodes if n.type == "TEX_IMAGE"]
     assert lt and lt[0].image.name == _LEAF_CARD_IMG
-    assert lt[0].image.size[0] == 128
+    assert lt[0].image.size[0] == 256
     assert {n.attribute_name for n in lc.node_tree.nodes
             if n.type == "ATTRIBUTE"} == {"tint", "dry"}
     _lpx = list(lt[0].image.pixels)[3::4]

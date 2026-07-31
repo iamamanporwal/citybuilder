@@ -19,17 +19,28 @@ import math
 import os
 
 try:
-    from . import geom
+    from . import geom, glbaudit
 except ImportError:  # plain python3 run (tests)
     import geom
+    import glbaudit
 
 try:
     import bpy
 except ImportError:  # pure-python context — JSON writers still work
     bpy = None
 
+if bpy is not None:
+    try:
+        from . import bakelib, vertexcolor
+    except ImportError:
+        import bakelib
+        import vertexcolor
+
 ATTRIBUTION = "© OpenStreetMap contributors (ODbL 1.0)"  # exact ODbL credit
 ROOT_NAME = "CityBuilder"  # collection tree exported to city_scene.glb
+
+# Desktop 1080p / 60 FPS texture budget — docs/dart-racer-optimization-plan.md §2.
+VRAM_BUDGET_MB = 192
 
 # Spawn scoring (specs/export-landmarks-props.md §A): classes outside this
 # table rank 1, matching the app's `CLASS_RANK[r.class] ?? 1`.
@@ -281,6 +292,17 @@ if bpy is not None:
         for child in coll.children:
             _collect_meshes(child, out)
 
+    def _bake_cache_dir():
+        """Persistent bake cache — the extension user dir when installed,
+        ~/.cache when running from source (headless tests)."""
+        try:
+            return bpy.utils.extension_path_user(__package__, path="bake",
+                                                 create=True)
+        except Exception:
+            d = os.path.expanduser("~/.cache/citybuilder_osm/bake")
+            os.makedirs(d, exist_ok=True)
+            return d
+
     class CITYBUILDER_OT_export_game(bpy.types.Operator):
         """Export unity_city.json + citymap_spawn.json + city_scene.glb"""
         bl_idname = "citybuilder.export_game"
@@ -290,10 +312,48 @@ if bpy is not None:
         directory: bpy.props.StringProperty(
             name="Output folder", subtype="DIR_PATH",
             description="Folder receiving unity_city.json, citymap_spawn.json, city_scene.glb")
+        bake_textures: bpy.props.BoolProperty(
+            name="Bake textures", default=True,
+            description="Bake every procedural material to image textures before "
+                        "export. WITHOUT THIS the glTF exporter cannot translate "
+                        "the shader graphs and the city loads in-engine as white "
+                        "untextured geometry")
+        texture_detail: bpy.props.EnumProperty(
+            name="Texture detail", default="MED",
+            description="Texels per metre of real surface. Resolution is derived "
+                        "per material from this and the material's tile, so a "
+                        "6 m grass tile and a 1 m manhole come out equally sharp",
+            items=[("LOW", "Low — 128 px/m", "Smallest bundle, mobile"),
+                   ("MED", "Medium — 256 px/m", "Balanced — the default"),
+                   ("HIGH", "High — 384 px/m", "Sharpest, ~2x the texture bytes")])
+        vertex_colors: bpy.props.BoolProperty(
+            name="Per-face variation (COLOR_0)", default=True,
+            description="Write facade palette, foliage tint, macro variation and "
+                        "wheel-path wear as vertex colour, so the variation a "
+                        "single baked tile cannot hold survives into the engine")
+        draco: bpy.props.BoolProperty(
+            name="Draco mesh compression", default=False,
+            description="Compress mesh data (typically 4-6x). The loader must "
+                        "support KHR_draco_mesh_compression")
+        rebake: bpy.props.BoolProperty(
+            name="Force rebake", default=False,
+            description="Ignore the on-disk bake cache and bake every material again")
 
         def invoke(self, context, event):
             context.window_manager.fileselect_add(self)
             return {"RUNNING_MODAL"}
+
+        def draw(self, context):
+            layout = self.layout
+            box = layout.box()
+            box.label(text="Game bundle", icon="EXPORT")
+            box.prop(self, "bake_textures")
+            sub = box.column()
+            sub.enabled = self.bake_textures
+            sub.prop(self, "texture_detail")
+            sub.prop(self, "vertex_colors")
+            sub.prop(self, "rebake")
+            box.prop(self, "draco")
 
         def execute(self, context):
             raw = context.scene.get("cb_export")
@@ -314,19 +374,30 @@ if bpy is not None:
 
             write_unity_json(data, out_dir)
             write_spawn_json(data, out_dir)
-            n_objects = self._export_glb(context, os.path.join(out_dir, "city_scene.glb"))
+            n_objects, findings = self._export_glb(
+                context, os.path.join(out_dir, "city_scene.glb"), out_dir)
 
+            fails = [f for f in findings if f[0] == "FAIL"]
+            for level, code, msg in findings:
+                self.report({"ERROR"} if level == "FAIL" else {"WARNING"},
+                            f"{code}: {msg}")
             self.report(
                 {"INFO"},
                 f"Exported {len(data.get('roads') or [])} roads, "
                 f"{len(data.get('buildings') or [])} buildings, "
                 f"{len(data.get('devices') or [])} devices, "
-                f"{n_objects} scene objects → {out_dir}")
+                f"{n_objects} scene objects → {out_dir}"
+                + (f"  [{len(fails)} audit failure(s)]" if fails else ""))
             return {"FINISHED"}
 
-        def _export_glb(self, context, filepath):
+        def _export_glb(self, context, filepath, out_dir):
             """GLB of the CityBuilder collection tree only, via selection filter.
-            glTF exporter handles Z-up → Y-up. Returns exported object count."""
+
+            The glTF exporter can only round-trip an image or a constant on a
+            Principled socket, so every procedural material is baked and
+            swapped for a glTF-safe twin first, and swapped back afterwards
+            whatever happens. Returns (exported object count, audit findings).
+            """
             root = bpy.data.collections.get(ROOT_NAME)
             targets = []
             if root:
@@ -335,7 +406,7 @@ if bpy is not None:
                 self.report({"WARNING"},
                             f"No mesh objects in the '{ROOT_NAME}' collection — "
                             "skipped city_scene.glb")
-                return 0
+                return 0, []
 
             wanted = {obj.name for obj in targets}
             selected = 0
@@ -350,16 +421,99 @@ if bpy is not None:
                     pass  # hidden template objects can't be (de)selected — skip
             if selected == 0:
                 self.report({"WARNING"}, "No selectable CityBuilder meshes — skipped GLB")
-                return 0
+                return 0, []
 
-            kwargs = dict(filepath=filepath, export_format="GLB", use_selection=True,
-                          export_yup=True, export_apply=True)
+            token, wrote_colors = [], False
+            wm = context.window_manager
+            wm.progress_begin(0, 100)
             try:
-                bpy.ops.export_scene.gltf(**kwargs)
-            except TypeError:  # older/newer exporter — drop optional kwargs
-                bpy.ops.export_scene.gltf(filepath=filepath, export_format="GLB",
-                                          use_selection=True)
-            return selected
+                if self.bake_textures:
+                    detail = self.texture_detail
+                    px_per_m = bakelib.DENSITY_PRESETS[detail]
+                    unit_res = bakelib.UNIT_RES[detail]
+                    fixed = bakelib.ensure_uvs(targets)
+                    if fixed:
+                        print(f"[citybuilder] box-projected UVs onto "
+                              f"{len(fixed)} mesh(es) that had none: {fixed[:8]}")
+                    if self.vertex_colors:
+                        hits = vertexcolor.write_colors(targets)
+                        wrote_colors = True
+                        print(f"[citybuilder] COLOR_0 written: {hits}")
+                        dropped = hits.get("slots_dropped_by_exporter", 0)
+                        if dropped:
+                            self.report({"WARNING"}, (
+                                f"COLOR_0: {dropped} material slot(s) carry "
+                                f"per-face variation that Blender's glTF writer "
+                                f"drops (it only serialises slot 0 of a "
+                                f"multi-material mesh). Facade palette variety "
+                                f"on those slots will not reach the engine — see "
+                                f"PLAN.md known limits."))
+                    mapping, entries = bakelib.bake_scene(
+                        targets, _bake_cache_dir(), px_per_m=px_per_m,
+                        context=context, unit_res=unit_res,
+                        force=self.rebake, vertex_color=wrote_colors,
+                        progress=lambda pct, label: wm.progress_update(int(pct)))
+                    bakelib.write_textures_manifest(
+                        os.path.join(out_dir, "textures_manifest.json"),
+                        entries, px_per_m)
+                    softest = sorted(
+                        (e for e in entries if e.get("px_per_m")),
+                        key=lambda e: e["px_per_m"])[:3]
+                    print(f"[citybuilder] baked {len(entries)} materials at "
+                          f"{px_per_m} px/m target; softest: "
+                          + ", ".join(f"{e['material']} {e['px_per_m']:.0f}px/m"
+                                      for e in softest))
+
+                    # Resident texture VRAM is what actually decides whether the
+                    # city runs in a browser, and the file size hides it: PNG and
+                    # JPEG decompress to full RGBA on the GPU. Report it here, at
+                    # export time, rather than let it be discovered as "20 FPS
+                    # for no visible reason" a day later.
+                    vram = sum(e.get("vramBytes") or 0 for e in entries) / 1e6
+                    vram_ktx2 = sum(
+                        bakelib.vram_bytes(e["resolution"], len(e.get("maps") or {}),
+                                           ktx2=True)
+                        for e in entries if e.get("resolution")) / 1e6
+                    print(f"[citybuilder] texture VRAM ~{vram:.0f} MB resident "
+                          f"(~{vram_ktx2:.0f} MB if KTX2-encoded)")
+                    if vram > VRAM_BUDGET_MB:
+                        self.report({"WARNING"}, (
+                            f"Texture VRAM ~{vram:.0f} MB exceeds the "
+                            f"{VRAM_BUDGET_MB} MB budget. PNG/JPEG decompress to "
+                            f"full RGBA on the GPU, so the file size hides this. "
+                            f"Encode KTX2/Basis (tools/ktx2-encode.mjs → "
+                            f"~{vram_ktx2:.0f} MB) or drop Texture detail to Low. "
+                            f"See docs/dart-racer-optimization-plan.md §W3."))
+                    token = bakelib.swap_materials(targets, mapping)
+                    # selection survives material swaps, but be explicit
+                    for obj in targets:
+                        try:
+                            obj.select_set(True)
+                        except RuntimeError:
+                            pass
+
+                kwargs = dict(filepath=filepath, export_format="GLB",
+                              use_selection=True, export_yup=True,
+                              export_apply=True, export_image_format="AUTO",
+                              export_vertex_color="MATERIAL" if wrote_colors else "NONE",
+                              export_draco_mesh_compression_enable=bool(self.draco))
+                try:
+                    bpy.ops.export_scene.gltf(**kwargs)
+                except TypeError:  # older/newer exporter — drop optional kwargs
+                    bpy.ops.export_scene.gltf(filepath=filepath,
+                                              export_format="GLB",
+                                              use_selection=True)
+            finally:
+                bakelib.restore_materials(token)
+                wm.progress_end()
+
+            findings = []
+            try:
+                gltf, blob = glbaudit.read_glb(filepath)
+                findings = glbaudit.audit(glbaudit.report(gltf, blob, filepath))
+            except Exception as e:
+                print(f"[citybuilder] GLB audit skipped: {e}")
+            return selected, findings
 
     _classes = (CITYBUILDER_OT_export_game,)
 else:

@@ -48,6 +48,8 @@ names the file(s) whose semantics we port 1:1.
 | 19 | Road width scaling ("stretch roads" ×k) | `roadScale.ts` | ❌ missing | v0.8 |
 | 20 | Traffic semantics (speed, signs, devices, audit) | `export/semantics.ts` | ⚠️ roads only, devices=[] | v0.8 |
 | 21 | Collider GLB (formatVersion 2, extras contract) | `export/colliderGlb.ts` | ❌ missing | v0.8 |
+| 21b | Baked glTF-safe materials + COLOR_0 + GLB audit | `export/bundle.ts` (bake is new) | ✅ v0.9.5 (`bakelib`/`vertexcolor`/`glbaudit`) | — |
+| 21c | Mesh compression (Draco) | `export/optimize.ts` | ✅ v0.9.5 toggle — measured 87.1 → 12.0 MB | default-on: TBD |
 | 22 | Minimap GLB, spawn v1, semantics v3 JSON | `export/bundle.ts` | ⚠️ spawn ✅, others missing | v0.8 |
 | 23 | Asset library (Sketchfab/CC0 curated GLBs) | `asset-library/` | ❌ missing | v0.9: KayKit props |
 | 24 | Screenshot-audit QA loop | `__cb` bridge + Playwright | ⚠️ render matrix exists | v0.6: pixel asserts |
@@ -421,6 +423,75 @@ Ordered by showcase impact:
 7. **`devices: []` in unity_city.json** — placements exist in build.py but aren't
    serialised with headings yet (Phase 5, ~50 lines: thread placements into
    `_export_payload`).
+7b. ~~**The exported GLB is untextured white in every engine**~~ — **FIXED in
+   v0.9.5.** Root cause: Blender's glTF writer only translates an image or a
+   constant on a Principled socket; every matlib graph is procedural, so the
+   writer silently dropped the Base Color link and wrote its default (white).
+   Measured 37/67 materials white; the other 30 shipped raw ambientCG albedo
+   with the AO/tint/wear/macro/wetness layers discarded. Fix: `bakelib.py`
+   bakes each material to metre-true tiles and rebuilds it glTF-native,
+   `vertexcolor.py` carries per-face variation as COLOR_0, `glbaudit.py` gates
+   the export, `test_bake.py` pins it. See §7c for what is still open.
+7bb. ~~**Baked textures read blurry on grass, terrain, asphalt and facades**~~
+   — **FIXED in v0.9.6.** v0.9.5 baked at a fixed 512 px, so texel density was
+   a function of tile size: grass resolved 85 px/m and terrain 43 px/m against
+   512 px/m on a 1 m manhole, and the soft surfaces are exactly the ones a
+   driver camera spends its pixels on. Fix: `resolution_for()` derives
+   resolution from a px/m target (Low 128 / Med 256 / High 384), several
+   oversized tiles were halved to stay inside the budget, and `test_bake.py`
+   asserts a 120 px/m floor. Cost measured on Prague at Medium: +1 MB of
+   texture for 4-8x the density. Card art went 128 -> 256 px at source.
+7c. **COLOR_0 only reaches material slot 0 of a multi-material mesh** (Blender
+   5.2 glTF writer; the data on the Blender mesh is correct, verified against
+   the evaluated depsgraph mesh). Asphalt wear on `Roads` and every
+   single-material mesh survive; facade palette variety on `building_wall` does
+   not. The export counts and reports the dropped slots. Two candidate fixes,
+   neither started: (a) duplicate + `mesh.separate(type='MATERIAL')` the merged
+   objects for the export only, (b) bake one material variant per palette entry
+   and remap `material_index` by tint bucket. (b) is exporter-independent and
+   costs ~12 extra materials; (a) is general but touches object identity.
+7d. **Resident texture VRAM is over budget at Medium and High** — the export's
+   dominant runtime cost, and the file size hides it completely because PNG/JPEG
+   decompress to full RGBA on the GPU. Measured over the 46-material tile
+   library at 3 maps each, with full mip chains:
+
+   | Texture detail | v0.9.6 | v0.9.7 (role ceilings) | v0.9.7 + KTX2 |
+   |---|---:|---:|---:|
+   | Low 128 px/m | 203 MB | 203 MB | **51 MB** |
+   | Medium 256 px/m | 813 MB | **460 MB** | **115 MB** |
+   | High 384 px/m | 1665 MB | 570 MB | **143 MB** |
+
+   Budget is 192 MB desktop / 96 MB mobile. A Medium export used to reside as
+   **~813 MB** behind a ~60 MB file — a browser thrashing at 20 FPS with nothing
+   in the log to explain it. **Partly fixed in v0.9.7:** `bakelib.ROLE_CEILINGS`
+   caps resolution per role on top of the density target (the 6.4 m facade tile
+   no longer reaches 2048 px), `textures_manifest.json` and the export operator
+   report resident VRAM, and `glbaudit` rule B4 fails the export over budget.
+   **Ceilings alone are not enough** — 1.8×, and Medium is still 2.4× over.
+   The remaining fix is KTX2/Basis (`tools/ktx2-encode.mjs`, written and
+   dry-runnable), which stays compressed on the GPU and brings Medium to 115 MB.
+   It needs the native `toktx` binary, which is not yet part of the toolchain, so
+   **until then export at Low for browser targets.** Codec policy is already
+   encoded: UASTC for normal/ORM (ETC1S ringing reads as roughness banding) and
+   UASTC for every `alphaMode: MASK` material (ETC1S's coarse alpha slice
+   dissolves a grass-blade mask, making foliage worse than uncompressed).
+7e. ~~**Night windows are wrong in every export**~~ — **FIXED in v0.9.8.** Two
+   bugs that cancelled each other out, so neither showed up on its own: the
+   emissive bake read the Emission COLOUR socket and discarded the node-driven
+   STRENGTH that masks the lit cells (every texel emitted → whole buildings
+   glowing as one slab), and the gate itself was a white-noise hash at 0.82.
+   A hash cannot survive the bake: `bakelib._FACADE_TILE` is 2 columns x 2
+   floors, so the whole exported city samples only FOUR hash values — the same
+   four constants for every facade material in every city — and none clears
+   0.82. So fixing the mask turned *every* window lit into *zero* windows lit.
+   Fix: bake normalised radiance (colour x strength) with the peak handed to
+   `KHR_materials_emissive_strength` (`bakelib.emissive_plan`), and
+   `matlib._lit_cell` lights one deterministic cell per 2x2 block (25%) on the
+   period the baked base colour already repeats on. Cycles renders lose the
+   per-cell scatter — the price of one tile per material. `test_bake.py` asserts
+   every emitting material has an `emissiveTexture` AND that the map reads as a
+   mask rather than a lit rectangle.
+
 8. **Tree-lawn doesn't taper at junction mouths** (needs per-station variable offsets —
    `offsetPolylineVar` port, Phase 1).
 9. **No benches/bins/vegetation/forest fill; single tree species** (Phase 2, pure ports
@@ -642,8 +713,20 @@ materials are.
 - **Two render presets**: EEVEE Next game-preview (fast, SSGI + shadows on) and Cycles
   showcase (adaptive sampling, denoise, 35 mm f/2.8 DOF for hero shots).
 - **LOD + budget guard** so a 1.5 km scene with all of the above stays interactive:
-  decimate distant buildings, cull props beyond N m, keep one merged mesh per material
-  family (already the rule — hold the line).
+  decimate distant buildings, cull props beyond N m, and merge **per (spatial cell,
+  material family)**.
+  > **Corrected in v0.9.7 — do not hold the old line.** This bullet used to read
+  > "keep one merged mesh per material family (already the rule — hold the line)".
+  > That rule is right for a still render and actively harmful for a driving game: a
+  > mesh whose bounding sphere spans the whole city is never frustum-culled, so 100 %
+  > of the geometry is submitted every frame no matter where the car is looking, and
+  > every increase in map size is a linear FPS regression. Merge inside a **256 m
+  > cell** instead — measured as the smallest cell that fits a 400-draw-call budget on
+  > a 2.9 km map, where 512 m halves draw calls again but submits 9× the triangles the
+  > camera cannot see. `glbaudit`'s B1 rule measures visible draw calls, not the file
+  > total, precisely so that partitioning is rewarded rather than punished. Full
+  > derivation and the cell-size sweep:
+  > [docs/dart-racer-optimization-plan.md](../docs/dart-racer-optimization-plan.md) §W2.
 - **Extend the ray-cast audit** (§4.2) into the headless matrix as a hard gate: fail the
   build if coplanar samples exceed ~0.5 % or greenery-over-road exceeds 5 samples. It
   caught every defect in this pass and it is cheap.
