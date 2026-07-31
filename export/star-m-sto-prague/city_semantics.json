@@ -3,7 +3,7 @@
   "semanticsVersion": 3,
   "city": "Staré Město, Prague",
   "attribution": "© OpenStreetMap contributors (ODbL 1.0)",
-  "exportedAt": "2026-07-21T14:42:01.242Z",
+  "exportedAt": "2026-07-30T13:45:46.571Z",
   "renderingScope": "Content-only export: clean unlit PBR (metallic-roughness). Lighting, shadows, post-FX, reflections and sky are the game engine’s responsibility.",
   "context": {
     "matrixVersion": "2026.07.10-1",
@@ -154502,13 +154502,13 @@
         "facade": "brick-red",
         "roof": "tile-red",
         "tint": "#a85f45",
-        "confidence": 0.8067582197487355,
+        "confidence": 0.9067582197487355,
         "provenance": [
           "recognizer: prewar-masonry / brick / gabled roof / 5 floors / historic",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=university, architecture=baroque, roof:shape=gabled, region=generic, climate=continental, zone=none, measured height",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=university, architecture=baroque, wikidata-style=baroque architecture, roof:shape=gabled, region=generic, climate=continental, zone=none, measured height",
           "appearance: descriptor-driven — brick-red / tile-red",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -154530,13 +154530,13 @@
         "facade": "brick-red",
         "roof": "bitumen-dark",
         "tint": "#c07a5c",
-        "confidence": 0.8147516273800284,
+        "confidence": 0.9147516273800284,
         "provenance": [
           "recognizer: prewar-masonry / brick / flat roof / 1 floors / historic",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=church, architecture=baroque, region=generic, climate=continental, zone=none, measured height",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=church, architecture=baroque, wikidata-style=baroque architecture, region=generic, climate=continental, zone=none, measured height",
           "appearance: descriptor-driven — brick-red / bitumen-dark",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -154558,13 +154558,13 @@
         "facade": "brick-brown",
         "roof": "bitumen-dark",
         "tint": "#a08464",
-        "confidence": 0.7836326490063221,
+        "confidence": 0.8836326490063221,
         "provenance": [
           "recognizer: prewar-masonry / brick / flat roof / 3 floors / historic",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=civic, architecture=neo-renaissance, region=generic, climate=continental, zone=none, measured height",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=civic, architecture=neo-renaissance, wikidata-style=Renaissance Revival architecture, region=generic, climate=continental, zone=none, measured height",
           "appearance: descriptor-driven — brick-brown / bitumen-dark",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -154586,13 +154586,13 @@
         "facade": "stucco-cool",
         "roof": "concrete-pale",
         "tint": "#bfc6c9",
-        "confidence": 0.8191001259628684,
+        "confidence": 0.9191001259628684,
         "provenance": [
           "recognizer: prewar-masonry / stone / flat roof / 7 floors / historic",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=civic, architecture=neo-renaissance, material=stone, region=generic, climate=continental, zone=none, measured height",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=civic, architecture=neo-renaissance, wikidata-style=Renaissance Revival architecture, material=stone, region=generic, climate=continental, zone=none, measured height",
           "appearance: descriptor-driven — stucco-cool / concrete-pale",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -154782,13 +154782,13 @@
         "facade": "brick-brown",
         "roof": "bitumen-dark",
         "tint": "#8f7355",
-        "confidence": 0.7856617780774833,
+        "confidence": 0.8856617780774833,
         "provenance": [
           "recognizer: prewar-masonry / brick / flat roof / 3 floors / prewar",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=civic, architecture=art_nouveau, roof:shape=flat, region=generic, climate=continental, zone=residential, measured height",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=civic, architecture=art_nouveau, wikidata-style=Art Nouveau architecture, roof:shape=flat, region=generic, climate=continental, zone=residential, measured height",
           "appearance: descriptor-driven — brick-brown / bitumen-dark",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -154919,16 +154919,16 @@
         644.3947310667271
       ],
       "resolution": {
-        "facade": "brick-brown",
+        "facade": "storefront-mixed",
         "roof": "bitumen-dark",
-        "tint": "#7d654c",
-        "confidence": 0.6,
+        "tint": "#cdb698",
+        "confidence": 0.9121862036082894,
         "provenance": [
-          "recognizer: neoclassical / stone / flat roof / 7 floors / prewar",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=civic, region=generic, climate=continental, zone=retail, measured height",
-          "appearance: resolver baseline (low descriptor confidence) — brick-brown / bitumen-dark",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "recognizer: contemporary-mixed / mixed / flat roof / 7 floors / contemporary",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=civic, wikidata-style=high-tech architecture, region=generic, climate=continental, zone=retail, measured height",
+          "appearance: descriptor-driven — storefront-mixed / bitumen-dark",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -154953,10 +154953,10 @@
         "confidence": 0.6953267235215753,
         "provenance": [
           "recognizer: neoclassical / stone / hipped roof / 2 floors / prewar",
-          "descriptor source: structured priors (no photo)",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
           "signals: type=civic, roof:shape=hipped, region=generic, climate=continental, zone=none, measured height",
           "appearance: descriptor-driven — stucco-cool / tile-red / hipped cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -155731,16 +155731,16 @@
         -35.7745701965191
       ],
       "resolution": {
-        "facade": "brick-brown",
+        "facade": "brick-red",
         "roof": "bitumen-dark",
-        "tint": "#8f7355",
-        "confidence": 0.6,
+        "tint": "#a85f45",
+        "confidence": 0.9140696211159229,
         "provenance": [
-          "recognizer: vernacular-residential / stucco / gabled roof / 3 floors / modern",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=residential, region=generic, climate=continental, zone=residential, measured height",
-          "appearance: resolver baseline (low descriptor confidence) — brick-brown / bitumen-dark / gabled cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "recognizer: prewar-masonry / brick / flat roof / 3 floors / historic",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=residential, wikidata-style=baroque architecture, region=generic, climate=continental, zone=residential, measured height",
+          "appearance: descriptor-driven — brick-red / bitumen-dark",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -155815,16 +155815,16 @@
         -988.0996384231814
       ],
       "resolution": {
-        "facade": "stucco-warm",
+        "facade": "brick-brown",
         "roof": "bitumen-dark",
-        "tint": "#e0cfa8",
-        "confidence": 0.5,
+        "tint": "#a08464",
+        "confidence": 0.91702318334952,
         "provenance": [
-          "recognizer: contemporary-mixed / mixed / pyramidal roof / 5 floors / modern",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=yes, roof:shape=pyramidal, region=generic, climate=continental, zone=park, estimated height",
-          "appearance: resolver baseline (low descriptor confidence) — stucco-warm / bitumen-dark / pyramidal cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "recognizer: prewar-masonry / brick / pyramidal roof / 5 floors / historic",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=yes, wikidata-style=Renaissance Revival architecture, roof:shape=pyramidal, region=generic, climate=continental, zone=park, estimated height",
+          "appearance: descriptor-driven — brick-brown / bitumen-dark / pyramidal cap",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -155871,16 +155871,16 @@
         293.7613519614289
       ],
       "resolution": {
-        "facade": "stucco-cool",
+        "facade": "brick-brown",
         "roof": "bitumen-dark",
-        "tint": "#c9cdc4",
-        "confidence": 0.6,
+        "tint": "#b09372",
+        "confidence": 0.9118863706756384,
         "provenance": [
-          "recognizer: contemporary-mixed / mixed / flat roof / 4 floors / modern",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=yes, region=generic, climate=continental, zone=commercial, measured height",
-          "appearance: resolver baseline (low descriptor confidence) — stucco-cool / bitumen-dark",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "recognizer: prewar-masonry / brick / flat roof / 4 floors / historic",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=yes, wikidata-style=Renaissance Revival architecture, region=generic, climate=continental, zone=commercial, measured height",
+          "appearance: descriptor-driven — brick-brown / bitumen-dark",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156073,10 +156073,10 @@
         "confidence": 0.7999999999999999,
         "provenance": [
           "recognizer: modernist-glass / glass / flat roof / 6 floors / contemporary",
-          "descriptor source: structured priors (no photo)",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
           "signals: type=office, region=generic, climate=continental, zone=residential, measured height",
           "appearance: resolver baseline (low descriptor confidence) — concrete-panel / concrete-pale",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156101,10 +156101,10 @@
         "confidence": 0.6890272509586065,
         "provenance": [
           "recognizer: vernacular-residential / stucco / mansard roof / 4 floors / modern",
-          "descriptor source: structured priors (no photo)",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
           "signals: type=residential, roof:shape=mansard, region=generic, climate=continental, zone=residential, measured height",
           "appearance: descriptor-driven — stucco-cool / tile-red / mansard cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156123,16 +156123,16 @@
         -1003.3373483718705
       ],
       "resolution": {
-        "facade": "stucco-cool",
+        "facade": "brick-brown",
         "roof": "tile-red",
-        "tint": "#b4bcb8",
-        "confidence": 0.687241947427392,
+        "tint": "#7d654c",
+        "confidence": 0.887241947427392,
         "provenance": [
-          "recognizer: vernacular-residential / stucco / mansard roof / 4 floors / modern",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=residential, roof:shape=mansard, region=generic, climate=continental, zone=residential, measured height",
-          "appearance: descriptor-driven — stucco-cool / tile-red / mansard cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "recognizer: prewar-masonry / brick / mansard roof / 4 floors / prewar",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=residential, wikidata-style=Art Nouveau architecture, roof:shape=mansard, region=generic, climate=continental, zone=residential, measured height",
+          "appearance: descriptor-driven — brick-brown / tile-red / mansard cap",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156157,10 +156157,10 @@
         "confidence": 0.688654740806669,
         "provenance": [
           "recognizer: contemporary-mixed / mixed / hipped roof / 6 floors / modern",
-          "descriptor source: structured priors (no photo)",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
           "signals: type=residential, roof:shape=hipped, region=generic, climate=continental, zone=residential, measured height",
           "appearance: descriptor-driven — brick-brown / tile-red / hipped cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156185,10 +156185,10 @@
         "confidence": 0.6,
         "provenance": [
           "recognizer: contemporary-mixed / mixed / flat roof / 5 floors / modern",
-          "descriptor source: structured priors (no photo)",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
           "signals: type=residential, region=generic, climate=continental, zone=residential, measured height",
           "appearance: resolver baseline (low descriptor confidence) — stucco-warm / bitumen-dark",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156213,10 +156213,10 @@
         "confidence": 0.6,
         "provenance": [
           "recognizer: vernacular-residential / stucco / gabled roof / 4 floors / modern",
-          "descriptor source: structured priors (no photo)",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
           "signals: type=residential, region=generic, climate=continental, zone=residential, measured height",
           "appearance: resolver baseline (low descriptor confidence) — stucco-warm / concrete-pale / gabled cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156409,10 +156409,10 @@
         "confidence": 0.6,
         "provenance": [
           "recognizer: vernacular-residential / stucco / gabled roof / 2 floors / modern",
-          "descriptor source: structured priors (no photo)",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
           "signals: type=yes, region=generic, climate=continental, zone=park, measured height",
           "appearance: resolver baseline (low descriptor confidence) — stucco-cool / bitumen-dark / gabled cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156431,16 +156431,16 @@
         57.33124506951038
       ],
       "resolution": {
-        "facade": "stucco-cool",
+        "facade": "brick-red",
         "roof": "tile-red",
-        "tint": "#bfc6c9",
-        "confidence": 0.700516975261271,
+        "tint": "#a85f45",
+        "confidence": 0.9005169752612711,
         "provenance": [
-          "recognizer: neoclassical / stone / hipped roof / 14 floors / prewar",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=civic, roof:shape=hipped, region=generic, climate=continental, zone=none, measured height",
-          "appearance: descriptor-driven — stucco-cool / tile-red",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "recognizer: prewar-masonry / brick / hipped roof / 14 floors / historic",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=civic, wikidata-style=Gothic architecture, roof:shape=hipped, region=generic, climate=continental, zone=none, measured height",
+          "appearance: descriptor-driven — brick-red / tile-red",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156462,13 +156462,13 @@
         "facade": "brick-red",
         "roof": "tile-red",
         "tint": "#b56a4f",
-        "confidence": 0.7882269523479045,
+        "confidence": 0.8882269523479045,
         "provenance": [
           "recognizer: prewar-masonry / brick / hipped roof / 2 floors / prewar",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=civic, architecture=art_nouveau, roof:shape=hipped, region=generic, climate=continental, zone=none, measured height",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=civic, architecture=art_nouveau, wikidata-style=Art Nouveau architecture, roof:shape=hipped, region=generic, climate=continental, zone=none, measured height",
           "appearance: descriptor-driven — brick-red / tile-red / hipped cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156487,16 +156487,16 @@
         38.95006543207085
       ],
       "resolution": {
-        "facade": "concrete-panel",
+        "facade": "brick-brown",
         "roof": "bitumen-dark",
-        "tint": "#b3b3ae",
-        "confidence": 0.6,
+        "tint": "#7d654c",
+        "confidence": 0.8813663527090103,
         "provenance": [
-          "recognizer: vernacular-residential / stucco / gabled roof / 1 floors / modern",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=yes, region=generic, climate=continental, zone=residential, measured height",
-          "appearance: resolver baseline (low descriptor confidence) — concrete-panel / bitumen-dark / gabled cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "recognizer: prewar-masonry / brick / flat roof / 1 floors / historic",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=yes, wikidata-style=baroque architecture, region=generic, climate=continental, zone=residential, measured height",
+          "appearance: descriptor-driven — brick-brown / bitumen-dark",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156545,14 +156545,14 @@
       "resolution": {
         "facade": "brick-brown",
         "roof": "bitumen-dark",
-        "tint": "#7d654c",
-        "confidence": 0.6,
+        "tint": "#8f7355",
+        "confidence": 0.8805261817481369,
         "provenance": [
-          "recognizer: vernacular-residential / stucco / gabled roof / 1 floors / modern",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=apartments, region=generic, climate=continental, zone=residential, measured height",
-          "appearance: resolver baseline (low descriptor confidence) — brick-brown / bitumen-dark / gabled cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "recognizer: prewar-masonry / brick / flat roof / 1 floors / prewar",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=apartments, wikidata-style=Art Nouveau architecture, region=generic, climate=continental, zone=residential, measured height",
+          "appearance: descriptor-driven — brick-brown / bitumen-dark",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156574,13 +156574,13 @@
         "facade": "brick-brown",
         "roof": "bitumen-dark",
         "tint": "#b09372",
-        "confidence": 0.6,
+        "confidence": 0.9144620212726295,
         "provenance": [
-          "recognizer: neoclassical / stone / hipped roof / 1 floors / prewar",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=civic, region=generic, climate=continental, zone=residential, measured height",
-          "appearance: resolver baseline (low descriptor confidence) — brick-brown / bitumen-dark / hipped cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "recognizer: prewar-masonry / brick / flat roof / 1 floors / prewar",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=civic, wikidata-style=Art Nouveau architecture, region=generic, climate=continental, zone=residential, measured height",
+          "appearance: descriptor-driven — brick-brown / bitumen-dark",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156742,13 +156742,13 @@
         "facade": "brick-red",
         "roof": "bitumen-dark",
         "tint": "#9c5540",
-        "confidence": 0.7885678377840668,
+        "confidence": 0.8885678377840668,
         "provenance": [
           "recognizer: prewar-masonry / brick / flat roof / 1 floors / prewar",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=civic, architecture=art_nouveau, region=generic, climate=continental, zone=residential, measured height",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=civic, architecture=art_nouveau, wikidata-style=Art Nouveau architecture, region=generic, climate=continental, zone=residential, measured height",
           "appearance: descriptor-driven — brick-red / bitumen-dark",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156773,10 +156773,10 @@
         "confidence": 0.6102404434233903,
         "provenance": [
           "recognizer: contemporary-mixed / glass / flat roof / 5 floors / contemporary",
-          "descriptor source: structured priors (no photo)",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
           "signals: type=yes, material=glass, region=generic, climate=continental, zone=none, measured height",
           "appearance: descriptor-driven — office-glass / bitumen-dark",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156801,10 +156801,10 @@
         "confidence": 0.6,
         "provenance": [
           "recognizer: neoclassical / stone / flat roof / 5 floors / prewar",
-          "descriptor source: structured priors (no photo)",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
           "signals: type=civic, region=generic, climate=continental, zone=none, measured height",
           "appearance: resolver baseline (low descriptor confidence) — stucco-warm / bitumen-dark",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -156969,10 +156969,10 @@
         "confidence": 0.6,
         "provenance": [
           "recognizer: contemporary-mixed / mixed / flat roof / 5 floors / modern",
-          "descriptor source: structured priors (no photo)",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
           "signals: type=monastery, region=generic, climate=continental, zone=none, measured height",
           "appearance: resolver baseline (low descriptor confidence) — stucco-cool / bitumen-dark",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -157081,10 +157081,10 @@
         "confidence": 0.6,
         "provenance": [
           "recognizer: vernacular-residential / stucco / gabled roof / 4 floors / modern",
-          "descriptor source: structured priors (no photo)",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
           "signals: type=residential, region=generic, climate=continental, zone=residential, measured height",
           "appearance: resolver baseline (low descriptor confidence) — stucco-warm / concrete-pale / gabled cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -157137,10 +157137,10 @@
         "confidence": 0.7999999999999999,
         "provenance": [
           "recognizer: vernacular-residential / stucco / gabled roof / 4 floors / modern",
-          "descriptor source: structured priors (no photo)",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
           "signals: type=office, region=generic, climate=continental, zone=residential, measured height",
           "appearance: resolver baseline (low descriptor confidence) — concrete-panel / concrete-pale / gabled cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -157162,13 +157162,13 @@
         "facade": "brick-red",
         "roof": "bitumen-dark",
         "tint": "#b56a4f",
-        "confidence": 0.8051374146528543,
+        "confidence": 0.9051374146528542,
         "provenance": [
           "recognizer: prewar-masonry / brick / flat roof / 2 floors / historic",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=synagogue, architecture=baroque, region=generic, climate=continental, zone=none, measured height",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=synagogue, architecture=baroque, wikidata-style=baroque architecture, region=generic, climate=continental, zone=none, measured height",
           "appearance: descriptor-driven — brick-red / bitumen-dark",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -157190,13 +157190,13 @@
         "facade": "brick-red",
         "roof": "bitumen-dark",
         "tint": "#a85f45",
-        "confidence": 0.8194284107256681,
+        "confidence": 0.919428410725668,
         "provenance": [
           "recognizer: prewar-masonry / brick / flat roof / 7 floors / historic",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=synagogue, architecture=gothic, region=generic, climate=continental, zone=residential, estimated height",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=synagogue, architecture=gothic, wikidata-style=Gothic architecture, region=generic, climate=continental, zone=residential, estimated height",
           "appearance: descriptor-driven — brick-red / bitumen-dark",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -157215,16 +157215,16 @@
         -231.54330703853046
       ],
       "resolution": {
-        "facade": "brick-brown",
+        "facade": "brick-red",
         "roof": "bitumen-dark",
-        "tint": "#a08464",
-        "confidence": 0.6,
+        "tint": "#9c5540",
+        "confidence": 0.8956666938588024,
         "provenance": [
-          "recognizer: contemporary-mixed / mixed / flat roof / 5 floors / modern",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=synagogue, region=generic, climate=continental, zone=residential, measured height",
-          "appearance: resolver baseline (low descriptor confidence) — brick-brown / bitumen-dark",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "recognizer: prewar-masonry / brick / flat roof / 5 floors / historic",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=synagogue, wikidata-style=Renaissance architecture, region=generic, climate=continental, zone=residential, measured height",
+          "appearance: descriptor-driven — brick-red / bitumen-dark",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -157246,13 +157246,13 @@
         "facade": "brick-brown",
         "roof": "tile-red",
         "tint": "#8f7355",
-        "confidence": 0.8148041327856481,
+        "confidence": 0.9148041327856481,
         "provenance": [
           "recognizer: prewar-masonry / brick / gabled roof / 9 floors / historic",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=church, architecture=gothic, roof:shape=gabled, region=generic, climate=continental, zone=none, measured height",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=church, architecture=gothic, wikidata-style=Gothic architecture, roof:shape=gabled, region=generic, climate=continental, zone=none, measured height",
           "appearance: descriptor-driven — brick-brown / tile-red",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -157333,10 +157333,10 @@
         "confidence": 0.6,
         "provenance": [
           "recognizer: neoclassical / stone / hipped roof / 1 floors / prewar",
-          "descriptor source: structured priors (no photo)",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
           "signals: type=civic, region=generic, climate=continental, zone=commercial, measured height",
           "appearance: resolver baseline (low descriptor confidence) — storefront-mixed / bitumen-dark / hipped cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -157355,16 +157355,16 @@
         304.8242588660937
       ],
       "resolution": {
-        "facade": "storefront-mixed",
-        "roof": "bitumen-dark",
-        "tint": "#c0a684",
-        "confidence": 0.6,
+        "facade": "concrete-panel",
+        "roof": "concrete-pale",
+        "tint": "#b3b3ae",
+        "confidence": 0.9116693872213364,
         "provenance": [
-          "recognizer: contemporary-mixed / mixed / flat roof / 1 floors / modern",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=yes, region=generic, climate=continental, zone=commercial, measured height",
-          "appearance: resolver baseline (low descriptor confidence) — storefront-mixed / bitumen-dark",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "recognizer: brutalist-concrete / concrete / flat roof / 1 floors / midcentury",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=yes, wikidata-style=brutalist architecture, region=generic, climate=continental, zone=commercial, measured height",
+          "appearance: descriptor-driven — concrete-panel / concrete-pale",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -157579,16 +157579,16 @@
         738.887629161406
       ],
       "resolution": {
-        "facade": "stucco-warm",
+        "facade": "brick-brown",
         "roof": "bitumen-dark",
-        "tint": "#d4b98e",
-        "confidence": 0.6,
+        "tint": "#b09372",
+        "confidence": 0.8914041571691632,
         "provenance": [
-          "recognizer: vernacular-residential / stucco / gabled roof / 2 floors / modern",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=yes, region=generic, climate=continental, zone=residential, measured height",
-          "appearance: resolver baseline (low descriptor confidence) — stucco-warm / bitumen-dark / gabled cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "recognizer: prewar-masonry / brick / flat roof / 2 floors / historic",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=yes, wikidata-style=baroque revival, region=generic, climate=continental, zone=residential, measured height",
+          "appearance: descriptor-driven — brick-brown / bitumen-dark",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -157722,13 +157722,13 @@
         "facade": "brick-brown",
         "roof": "tile-red",
         "tint": "#b09372",
-        "confidence": 0.7112914126180112,
+        "confidence": 0.9112914126180113,
         "provenance": [
-          "recognizer: contemporary-mixed / mixed / gabled roof / 5 floors / modern",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=residential, roof:shape=gabled, region=generic, climate=continental, zone=residential, measured height",
+          "recognizer: prewar-masonry / brick / gabled roof / 5 floors / historic",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=residential, wikidata-style=Renaissance Revival architecture, roof:shape=gabled, region=generic, climate=continental, zone=residential, measured height",
           "appearance: descriptor-driven — brick-brown / tile-red / gabled cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -157750,13 +157750,13 @@
         "facade": "brick-brown",
         "roof": "tile-red",
         "tint": "#8f7355",
-        "confidence": 0.6979090919252484,
+        "confidence": 0.8979090919252485,
         "provenance": [
-          "recognizer: contemporary-mixed / mixed / gabled roof / 5 floors / modern",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=residential, roof:shape=gabled, region=generic, climate=continental, zone=residential, measured height",
+          "recognizer: prewar-masonry / brick / gabled roof / 5 floors / historic",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=residential, wikidata-style=Renaissance Revival architecture, roof:shape=gabled, region=generic, climate=continental, zone=residential, measured height",
           "appearance: descriptor-driven — brick-brown / tile-red / gabled cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -157834,13 +157834,13 @@
         "facade": "storefront-mixed",
         "roof": "tile-red",
         "tint": "#c9b08e",
-        "confidence": 0.7179486794024705,
+        "confidence": 0.9179486794024706,
         "provenance": [
           "recognizer: contemporary-mixed / mixed / gabled roof / 5 floors / modern",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=residential, roof:shape=gabled, region=generic, climate=continental, zone=residential, measured height",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=residential, wikidata-style=Historicism, roof:shape=gabled, region=generic, climate=continental, zone=residential, measured height",
           "appearance: descriptor-driven — storefront-mixed / tile-red / gabled cap",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -158223,16 +158223,16 @@
         -49.181013564870995
       ],
       "resolution": {
-        "facade": "stucco-cool",
-        "roof": "concrete-pale",
-        "tint": "#d3d6cd",
-        "confidence": 0.6,
+        "facade": "brick-brown",
+        "roof": "bitumen-dark",
+        "tint": "#b09372",
+        "confidence": 0.8988461076933891,
         "provenance": [
-          "recognizer: contemporary-mixed / mixed / flat roof / 5 floors / modern",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=house, region=generic, climate=continental, zone=residential, measured height",
-          "appearance: resolver baseline (low descriptor confidence) — stucco-cool / concrete-pale",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "recognizer: prewar-masonry / brick / flat roof / 5 floors / prewar",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=house, wikidata-style=Art Nouveau architecture, region=generic, climate=continental, zone=residential, measured height",
+          "appearance: descriptor-driven — brick-brown / bitumen-dark",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }
@@ -158279,16 +158279,16 @@
         -29.91530734618574
       ],
       "resolution": {
-        "facade": "stucco-cool",
+        "facade": "storefront-mixed",
         "roof": "bitumen-dark",
-        "tint": "#b4bcb8",
-        "confidence": 0.6,
+        "tint": "#cdb698",
+        "confidence": 0.8929966051410884,
         "provenance": [
           "recognizer: contemporary-mixed / mixed / flat roof / 6 floors / modern",
-          "descriptor source: structured priors (no photo)",
-          "signals: type=apartments, region=generic, climate=continental, zone=residential, measured height",
-          "appearance: resolver baseline (low descriptor confidence) — stucco-cool / bitumen-dark",
-          "path: descriptor-facade (upgrade → sketchfab-search)",
+          "descriptor source: priors (VLM endpoint not configured — photo available for upgrade)",
+          "signals: type=apartments, wikidata-style=cubism, region=generic, climate=continental, zone=residential, measured height",
+          "appearance: descriptor-driven — storefront-mixed / bitumen-dark",
+          "path: descriptor-facade (upgrade → photo-generate)",
           "VLM: Needs a vision-language endpoint (photo + priors → descriptor). Set VITE_VLM_ENDPOINT to enable."
         ]
       }

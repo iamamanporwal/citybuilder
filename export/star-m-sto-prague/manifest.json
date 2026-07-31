@@ -19,7 +19,7 @@
     "environment": {
       "file": "city_scene.glb",
       "role": "environment",
-      "bytes": 59087824,
+      "bytes": 56524800,
       "contentType": "model/gltf-binary"
     },
     "collider": {
@@ -43,7 +43,7 @@
     "semantics": {
       "file": "city_semantics.json",
       "role": "semantics",
-      "bytes": 5322479,
+      "bytes": 5324812,
       "contentType": "application/json"
     },
     "spawn": {
@@ -58,6 +58,18 @@
       "bytes": 12144,
       "contentType": "application/json"
     }
+  },
+  "optimizer": {
+    "materialsBefore": 3793,
+    "materialsAfter": 89,
+    "meshesBefore": 11836,
+    "meshesAfter": 2031,
+    "cells": 89,
+    "unbakeableTransforms": 0,
+    "unbakeableReasons": {},
+    "multiMaterialSplit": 2324,
+    "multiMaterialPassthrough": 0,
+    "colliderNodes": 15
   },
   "warnings": [
     "116 width jump(s) >60% between connected same-class segments — carriageway will visibly step; needs cross-section blending.",
