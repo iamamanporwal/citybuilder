@@ -269,10 +269,17 @@ const ROAD_MATERIALS_ARCADE: Record<RoadSurfaceSet, THREE.MeshStandardMaterial> 
   gravel: ROAD_MATERIALS.gravel,
 }
 
-// tile every attached map (albedo AND normal) to the same 6 m world period so
-// the normal never tiles at a different rate than the albedo it rides on
+// Tile EVERY attached map to the same 6 m world period, so no map tiles at a
+// different rate than the albedo it rides on. This used to cover only albedo +
+// normal, which left roughnessMap/metalnessMap (the shared `mr` texture) at
+// repeat 1 — a 1 m period against the albedo's 6 m, so the roughness pattern
+// tiled six times too fast on every road in the city. Invisible in a still,
+// obvious as a crawling shimmer under a moving sun
+// (docs/dart-racer-render-fidelity-plan.md C2).
 for (const m of [...Object.values(ROAD_MATERIALS), ARCADE_ASPHALT]) {
-  for (const t of [m.map, m.normalMap]) t?.repeat.set(1 / ROAD_TILE_M, 1 / ROAD_TILE_M)
+  for (const t of [m.map, m.normalMap, m.roughnessMap, m.metalnessMap]) {
+    t?.repeat.set(1 / ROAD_TILE_M, 1 / ROAD_TILE_M)
+  }
 }
 
 export type RoadStyle = 'realistic' | 'arcade'
@@ -300,11 +307,19 @@ export function roadMaterial(set: RoadSurfaceSet, uvSeed = 0): THREE.MeshStandar
   m.customProgramCacheKey = base.customProgramCacheKey
   const ox = uvSeed % 1
   const oy = (uvSeed * 7.13) % 1
-  m.map = base.map!.clone()
-  m.map.offset.set(ox, oy)
-  if (base.normalMap) {
-    m.normalMap = base.normalMap.clone()
-    m.normalMap.offset.set(ox, oy)
+  // EVERY attached map takes the same offset. Offsetting only albedo + normal
+  // left roughnessMap/metalnessMap (the shared `mr` texture) at offset 0, so the
+  // roughness pattern slid out of register with the albedo it belongs to by the
+  // jitter amount — the same class of defect as a mis-tiled normal map
+  // (docs/dart-racer-render-fidelity-plan.md C2). It also blocked the export
+  // optimizer from baking the transform into UVs, which kept 994 road materials
+  // unique and unmergeable.
+  for (const slot of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap'] as const) {
+    const src = base[slot]
+    if (!src) continue
+    const t = src.clone()
+    t.offset.set(ox, oy)
+    m[slot] = t
   }
   return m
 }
@@ -317,7 +332,16 @@ export const sidewalkMaterial = std({
   roughness: 1,
   metalness: 1,
 })
-for (const t of [sidewalkMaterial.map!, sidewalkMaterial.normalMap!]) t.repeat.set(1 / 2.4, 1 / 2.4)
+// Same rule as the road set above: every map, or the roughness detail tiles at a
+// different period than the albedo (here 2.4× too fast).
+for (const t of [
+  sidewalkMaterial.map,
+  sidewalkMaterial.normalMap,
+  sidewalkMaterial.roughnessMap,
+  sidewalkMaterial.metalnessMap,
+]) {
+  t?.repeat.set(1 / 2.4, 1 / 2.4)
+}
 
 // ---- "Framed roads" style (procgen/framedRoads.ts): a bright smooth concrete
 // curb strip that frames the carriageway, plus its footpath. Both DoubleSide so

@@ -114,6 +114,16 @@ export function buildRoofCap(
   const pitch = Math.max(1.2, Math.min(minExtent * (form === 'skillion' ? 0.22 : 0.35), 6))
   const apex = new THREE.Vector3(0, topY + pitch, 0)
   const positions: number[] = []
+  // UVs in METRES, planar on XZ — the convention every other surface in this
+  // pipeline uses (roof materials tile at repeat 1/4, i.e. a 4 m period), so the
+  // tile lands at true physical scale and neighbouring roof faces stay in
+  // register. Without this attribute the fan carried position only, and a
+  // textured roof material with no TEXCOORD_0 cannot be sampled at all: every
+  // pitched roof in the city fell back to its white baseColorFactor and rendered
+  // as a flat untextured slab. Found by glbaudit rule F3.
+  // The planar projection foreshortens the tile by cos(pitch) up the slope,
+  // which is invisible at roof pitches and keeps the projection seam-free.
+  const uvs: number[] = []
   const n = fp.length
   for (let i = 0; i < n; i++) {
     const a = fp[i]
@@ -123,9 +133,15 @@ export function buildRoofCap(
       bb.x - c.x, topY, bb.z - c.z,
       apex.x, apex.y, apex.z,
     )
+    uvs.push(
+      a.x - c.x, a.z - c.z,
+      bb.x - c.x, bb.z - c.z,
+      apex.x, apex.z,
+    )
   }
   const geo = new THREE.BufferGeometry()
   geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3))
+  geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2))
   geo.computeVertexNormals()
   const mesh = new THREE.Mesh(geo, capMaterial(res))
   mesh.castShadow = true

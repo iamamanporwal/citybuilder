@@ -133,12 +133,34 @@ async function main() {
     bounds: bundle.bounds,
     baked: args.bake,
     files: manifestFiles,
+    // The optimizer's own numbers, so a draw-call or material regression is
+    // visible in the artifact instead of needing a separate audit run.
+    // docs/dart-racer-optimization-plan.md §2.
+    optimizer: bundle.stats,
     warnings: bundle.warnings.map((w) => w.message),
   }
   writeFileSync(join(outDir, 'manifest.json'), JSON.stringify(manifest, null, 2))
 
+  const s = bundle.stats
+  console.log(
+    `\n  optimizer: materials ${s.materialsBefore} → ${s.materialsAfter}   ` +
+      `meshes ${s.meshesBefore} → ${s.meshesAfter}   ${s.cells} cell(s)`,
+  )
+  if (s.unbakeableTransforms)
+    console.log(
+      `             ${s.unbakeableTransforms} material(s) kept a per-object texture transform (§W1): ` +
+        Object.entries(s.unbakeableReasons)
+          .map(([k, v]) => `${k}×${v}`)
+          .join(', '),
+    )
+  if (s.multiMaterialSplit)
+    console.log(`             ${s.multiMaterialSplit} multi-material mesh(es) split by material slot`)
+  if (s.multiMaterialPassthrough)
+    console.log(`             ${s.multiMaterialPassthrough} multi-material mesh(es) had no groups — unmerged draw calls`)
+
   console.log(`\nDone in ${((Date.now() - t0) / 1000).toFixed(1)}s → ${outDir}/`)
   if (bundle.warnings.length) console.log(`${bundle.warnings.length} geometry warning(s) — see manifest.json`)
+  console.log('Next: `npm run bake -- ' + join(outDir, 'city_scene.glb') + '` (§P1) then `npm run audit:glb`')
 }
 
 main().catch((e) => {

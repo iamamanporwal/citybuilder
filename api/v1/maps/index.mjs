@@ -23176,7 +23176,9 @@ var ROAD_MATERIALS_ARCADE = {
   gravel: ROAD_MATERIALS.gravel
 };
 for (const m of [...Object.values(ROAD_MATERIALS), ARCADE_ASPHALT]) {
-  for (const t of [m.map, m.normalMap]) t?.repeat.set(1 / ROAD_TILE_M, 1 / ROAD_TILE_M);
+  for (const t of [m.map, m.normalMap, m.roughnessMap, m.metalnessMap]) {
+    t?.repeat.set(1 / ROAD_TILE_M, 1 / ROAD_TILE_M);
+  }
 }
 var activeRoadStyle = "realistic";
 function setRoadStyle(style) {
@@ -23190,11 +23192,12 @@ function roadMaterial(set, uvSeed = 0) {
   m.customProgramCacheKey = base.customProgramCacheKey;
   const ox = uvSeed % 1;
   const oy = uvSeed * 7.13 % 1;
-  m.map = base.map.clone();
-  m.map.offset.set(ox, oy);
-  if (base.normalMap) {
-    m.normalMap = base.normalMap.clone();
-    m.normalMap.offset.set(ox, oy);
+  for (const slot of ["map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap"]) {
+    const src = base[slot];
+    if (!src) continue;
+    const t = src.clone();
+    t.offset.set(ox, oy);
+    m[slot] = t;
   }
   return m;
 }
@@ -23206,7 +23209,14 @@ var sidewalkMaterial = std({
   roughness: 1,
   metalness: 1
 });
-for (const t of [sidewalkMaterial.map, sidewalkMaterial.normalMap]) t.repeat.set(1 / 2.4, 1 / 2.4);
+for (const t of [
+  sidewalkMaterial.map,
+  sidewalkMaterial.normalMap,
+  sidewalkMaterial.roughnessMap,
+  sidewalkMaterial.metalnessMap
+]) {
+  t?.repeat.set(1 / 2.4, 1 / 2.4);
+}
 var curbFrameMaterial = std({ color: "#cfccc1", roughness: 0.78, metalness: 0, side: THREE4.DoubleSide });
 var framedWalkMaterial = std({ color: "#c6c3b8", roughness: 0.85, metalness: 0, side: THREE4.DoubleSide });
 var framedVergeMaterial = std({ color: "#5d7050", roughness: 1, metalness: 0, side: THREE4.DoubleSide });
@@ -26223,6 +26233,7 @@ function buildRoofCap(fp, c, form, topY, res) {
   const pitch = Math.max(1.2, Math.min(minExtent * (form === "skillion" ? 0.22 : 0.35), 6));
   const apex = new THREE9.Vector3(0, topY + pitch, 0);
   const positions = [];
+  const uvs = [];
   const n = fp.length;
   for (let i = 0; i < n; i++) {
     const a = fp[i];
@@ -26238,9 +26249,18 @@ function buildRoofCap(fp, c, form, topY, res) {
       apex.y,
       apex.z
     );
+    uvs.push(
+      a.x - c.x,
+      a.z - c.z,
+      bb.x - c.x,
+      bb.z - c.z,
+      apex.x,
+      apex.z
+    );
   }
   const geo = new THREE9.BufferGeometry();
   geo.setAttribute("position", new THREE9.Float32BufferAttribute(positions, 3));
+  geo.setAttribute("uv", new THREE9.Float32BufferAttribute(uvs, 2));
   geo.computeVertexNormals();
   const mesh2 = new THREE9.Mesh(geo, capMaterial(res));
   mesh2.castShadow = true;
@@ -29782,14 +29802,45 @@ function buildTrafficAudit(roads, devices) {
 import * as THREE21 from "three";
 import { mergeGeometries as mergeGeometries3 } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 var KEEP_ATTRS = /* @__PURE__ */ new Set(["position", "normal", "uv", "color"]);
+var DEFAULT_CELL_SIZE_M = 256;
+var TEX_SLOTS = ["map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap", "aoMap"];
 function q2(v) {
   return Math.round(v * 1e3) / 1e3;
 }
-function texId(t) {
-  if (!t) return "-";
-  return `${t.source?.uuid ?? t.uuid}:${q2(t.repeat.x)}x${q2(t.repeat.y)}:${t.colorSpace}`;
+var IDENTITY_UV = { su: 1, sv: 1, ou: 0, ov: 0 };
+function isIdentity(t) {
+  return t.su === 1 && t.sv === 1 && t.ou === 0 && t.ov === 0;
 }
-function materialSignature(m) {
+function textures(m) {
+  const s = m;
+  return TEX_SLOTS.map((slot) => s[slot]).filter((t) => !!t);
+}
+function bakeableUvTransform(m, reasons) {
+  const note = (r) => {
+    if (reasons) reasons[r] = (reasons[r] || 0) + 1;
+    return null;
+  };
+  const maps = textures(m);
+  if (maps.length === 0) return IDENTITY_UV;
+  const first = maps[0];
+  for (const t of maps) {
+    if (q2(t.repeat.x) !== q2(first.repeat.x) || q2(t.repeat.y) !== q2(first.repeat.y)) return note("slot-mismatch");
+    if (q2(t.offset.x) !== q2(first.offset.x) || q2(t.offset.y) !== q2(first.offset.y)) return note("slot-mismatch");
+  }
+  const xf = { su: first.repeat.x, sv: first.repeat.y, ou: first.offset.x, ov: first.offset.y };
+  if (isIdentity(xf)) return IDENTITY_UV;
+  for (const t of maps) {
+    if (t.rotation !== 0) return note("rotation");
+    if (t.wrapS !== THREE21.RepeatWrapping || t.wrapT !== THREE21.RepeatWrapping) return note("wrap");
+  }
+  return xf;
+}
+function texId(t, baked) {
+  if (!t) return "-";
+  const xf = baked ? "" : `:${q2(t.repeat.x)}x${q2(t.repeat.y)}:${q2(t.offset.x)},${q2(t.offset.y)}`;
+  return `${t.source?.uuid ?? t.uuid}${xf}:${t.colorSpace}`;
+}
+function materialSignature(m, baked) {
   const s = m;
   return [
     m.type,
@@ -29802,20 +29853,29 @@ function materialSignature(m) {
     q2(m.opacity),
     m.side,
     m.depthWrite ? "1" : "0",
+    q2(m.alphaTest ?? 0),
     s.vertexColors ? "1" : "0",
-    texId(s.map),
-    texId(s.normalMap),
-    texId(s.roughnessMap),
-    texId(s.metalnessMap),
-    texId(s.emissiveMap)
+    texId(s.map, baked),
+    texId(s.normalMap, baked),
+    texId(s.roughnessMap, baked),
+    texId(s.metalnessMap, baked),
+    texId(s.emissiveMap, baked)
   ].join("|");
 }
-function canonicalize(m) {
+function canonicalize(m, baked) {
   const clone = m.clone();
   const s = clone;
-  for (const slot of ["map", "normalMap", "roughnessMap", "metalnessMap", "emissiveMap"]) {
+  for (const slot of TEX_SLOTS) {
     const tex = s[slot];
-    if (tex && (tex.offset.x !== 0 || tex.offset.y !== 0)) {
+    if (!tex) continue;
+    if (baked) {
+      if (tex.repeat.x !== 1 || tex.repeat.y !== 1 || tex.offset.x !== 0 || tex.offset.y !== 0) {
+        const t = tex.clone();
+        t.repeat.set(1, 1);
+        t.offset.set(0, 0);
+        s[slot] = t;
+      }
+    } else if (tex.offset.x !== 0 || tex.offset.y !== 0) {
       const t = tex.clone();
       t.offset.set(0, 0);
       s[slot] = t;
@@ -29823,7 +29883,19 @@ function canonicalize(m) {
   }
   return clone;
 }
-function prepGeometry(geo, matrix) {
+function applyUvTransform(g, t) {
+  if (isIdentity(t)) return;
+  const uv = g.getAttribute("uv");
+  if (!uv) return;
+  const src = uv.array;
+  const out = new Float32Array(uv.count * 2);
+  for (let i = 0; i < uv.count; i++) {
+    out[i * 2] = src[i * uv.itemSize] * t.su + t.ou;
+    out[i * 2 + 1] = src[i * uv.itemSize + 1] * t.sv + t.ov;
+  }
+  g.setAttribute("uv", new THREE21.BufferAttribute(out, 2));
+}
+function prepGeometry(geo, matrix, uv) {
   if (!geo.getAttribute("position")) return null;
   const g = geo.clone();
   g.morphAttributes = {};
@@ -29831,6 +29903,7 @@ function prepGeometry(geo, matrix) {
     if (!KEEP_ATTRS.has(name)) g.deleteAttribute(name);
   }
   g.applyMatrix4(matrix);
+  applyUvTransform(g, uv);
   if (!g.getIndex()) {
     const count = g.getAttribute("position").count;
     const arr = count > 65535 ? new Uint32Array(count) : new Uint16Array(count);
@@ -29842,46 +29915,118 @@ function prepGeometry(geo, matrix) {
 function attributeSignature(g) {
   return Object.keys(g.attributes).sort().join(",");
 }
-function optimizeSceneForExport(root) {
+function splitByGroups(geo, count) {
+  const groups = geo.groups;
+  if (!groups || groups.length === 0) return null;
+  const index = geo.getIndex();
+  const out = [];
+  for (const group of groups) {
+    const start = group.start;
+    const total = index ? index.count : geo.getAttribute("position").count;
+    const len = Math.min(group.count === Infinity ? total - start : group.count, total - start);
+    if (len <= 0) continue;
+    const remap = /* @__PURE__ */ new Map();
+    const localIndex = new Uint32Array(len);
+    for (let i = 0; i < len; i++) {
+      const vi = index ? index.getX(start + i) : start + i;
+      let local = remap.get(vi);
+      if (local === void 0) {
+        local = remap.size;
+        remap.set(vi, local);
+      }
+      localIndex[i] = local;
+    }
+    const sub = new THREE21.BufferGeometry();
+    for (const [name, attr] of Object.entries(geo.attributes)) {
+      const src = attr;
+      const items = src.itemSize;
+      const dst = new Float32Array(remap.size * items);
+      for (const [vi, local] of remap) {
+        for (let c = 0; c < items; c++) dst[local * items + c] = src.array[vi * items + c];
+      }
+      sub.setAttribute(name, new THREE21.BufferAttribute(dst, items, src.normalized));
+    }
+    const idxArr = remap.size > 65535 ? localIndex : new Uint16Array(localIndex);
+    sub.setIndex(new THREE21.BufferAttribute(idxArr, 1));
+    out.push({ geo: sub, materialIndex: Math.min(group.materialIndex ?? 0, count - 1) });
+  }
+  return out.length > 0 ? out : null;
+}
+var _centre = new THREE21.Vector3();
+function cellKeyForMesh(g, matrix, size) {
+  if (size <= 0) return "0_0";
+  g.computeBoundingBox();
+  const bb = g.boundingBox;
+  if (!bb) return "0_0";
+  bb.getCenter(_centre).applyMatrix4(matrix);
+  if (!Number.isFinite(_centre.x) || !Number.isFinite(_centre.z)) return "0_0";
+  return `${Math.floor(_centre.x / size)}_${Math.floor(_centre.z / size)}`;
+}
+function optimizeSceneForExport(root, opts = {}) {
+  const cellSizeM = opts.cellSizeM ?? DEFAULT_CELL_SIZE_M;
   root.updateMatrixWorld(true);
   const canonical = /* @__PURE__ */ new Map();
   const seenMaterials = /* @__PURE__ */ new Set();
   const buckets = /* @__PURE__ */ new Map();
+  const cells = /* @__PURE__ */ new Set();
   const passthrough = [];
   let meshesBefore = 0;
+  let unbakeableTransforms = 0;
+  const unbakeableReasons = {};
+  let multiMaterialSplit = 0;
+  let multiMaterialPassthrough = 0;
+  const addPiece = (geo, mat, matrix, cell) => {
+    seenMaterials.add(mat);
+    const plan = bakeableUvTransform(mat, unbakeableReasons);
+    const baked = plan !== null;
+    if (!baked) unbakeableTransforms++;
+    const sig = materialSignature(mat, baked);
+    let canon = canonical.get(sig);
+    if (!canon) {
+      canon = canonicalize(mat, baked);
+      canonical.set(sig, canon);
+    }
+    const g = prepGeometry(geo, matrix, plan ?? IDENTITY_UV);
+    if (!g) return;
+    cells.add(cell);
+    const key = `${cell}##${sig}##${attributeSignature(g)}`;
+    let bucket = buckets.get(key);
+    if (!bucket) {
+      bucket = { mat: canon, geos: [], cell };
+      buckets.set(key, bucket);
+    }
+    bucket.geos.push(g);
+  };
   root.traverse((o) => {
     const mesh2 = o;
     if (!mesh2.isMesh) return;
     const geo = mesh2.geometry;
     if (!geo || !geo.getAttribute("position")) return;
     meshesBefore++;
+    const cell = cellKeyForMesh(geo, mesh2.matrixWorld, cellSizeM);
     if (Array.isArray(mesh2.material)) {
+      const mats2 = mesh2.material;
+      const pieces = splitByGroups(geo, mats2.length);
+      if (pieces) {
+        multiMaterialSplit++;
+        for (const piece of pieces) {
+          const mat = mats2[piece.materialIndex];
+          if (!mat) continue;
+          addPiece(piece.geo, mat, mesh2.matrixWorld, cell);
+        }
+        return;
+      }
+      multiMaterialPassthrough++;
       const clone = mesh2.clone(false);
       clone.geometry = geo.clone().applyMatrix4(mesh2.matrixWorld);
       clone.position.set(0, 0, 0);
       clone.quaternion.identity();
       clone.scale.set(1, 1, 1);
-      mesh2.material.forEach((m) => seenMaterials.add(m));
+      mats2.forEach((m) => seenMaterials.add(m));
       passthrough.push(clone);
       return;
     }
-    const mat = mesh2.material;
-    seenMaterials.add(mat);
-    const sig = materialSignature(mat);
-    let canon = canonical.get(sig);
-    if (!canon) {
-      canon = canonicalize(mat);
-      canonical.set(sig, canon);
-    }
-    const g = prepGeometry(geo, mesh2.matrixWorld);
-    if (!g) return;
-    const key = `${sig}##${attributeSignature(g)}`;
-    let bucket = buckets.get(key);
-    if (!bucket) {
-      bucket = { mat: canon, geos: [] };
-      buckets.set(key, bucket);
-    }
-    bucket.geos.push(g);
+    addPiece(geo, mesh2.material, mesh2.matrixWorld, cell);
   });
   const group = new THREE21.Group();
   group.name = root.name || "citybuilder_scene";
@@ -29895,7 +30040,7 @@ function optimizeSceneForExport(root) {
     }
     if (merged) {
       const mesh2 = new THREE21.Mesh(merged, b.mat);
-      mesh2.name = `batch_${idx++}`;
+      mesh2.name = cellSizeM > 0 ? `cell_${b.cell}_batch_${idx++}` : `batch_${idx++}`;
       group.add(mesh2);
     } else {
       b.geos.forEach((g) => group.add(new THREE21.Mesh(g, b.mat)));
@@ -29908,7 +30053,12 @@ function optimizeSceneForExport(root) {
       materialsBefore: seenMaterials.size,
       materialsAfter: canonical.size,
       meshesBefore,
-      meshesAfter: group.children.length
+      meshesAfter: group.children.length,
+      cells: cells.size || 1,
+      unbakeableTransforms,
+      unbakeableReasons,
+      multiMaterialSplit,
+      multiMaterialPassthrough
     }
   };
 }

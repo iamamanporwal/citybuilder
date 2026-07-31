@@ -53,6 +53,16 @@ export interface ExportBundle {
     materialsAfter: number
     meshesBefore: number
     meshesAfter: number
+    /** Spatial cells the visual batches were partitioned into (§W2). */
+    cells: number
+    /** Materials whose texture transform could not be baked into UVs (§W1). */
+    unbakeableTransforms: number
+    /** Why each refusal happened — the lead for fixing the rest. */
+    unbakeableReasons: Record<string, number>
+    /** Multi-material meshes split per material slot so they could batch. */
+    multiMaterialSplit: number
+    /** Multi-material meshes with no usable groups — permanent draw calls. */
+    multiMaterialPassthrough: number
     colliderNodes: number
   }
   versions: { semantics: number; collider: number; spawn: number }
